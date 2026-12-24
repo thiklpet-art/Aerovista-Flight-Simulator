@@ -1,0 +1,6 @@
+{
+  "name": "AeroVista Flight Simulator",
+  "description": "Interactive 3D browser flight simulator with 6-DOF aerodynamics, procedural alpine runway, Web Audio propeller synthesis, and translucent aviation HUD.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
