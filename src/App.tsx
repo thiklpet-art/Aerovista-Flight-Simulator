@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FlightHUD } from './components/FlightHUD';
+import { HotasSettingsModal } from './components/HotasSettingsModal';
 import { LaunchOverlay } from './components/LaunchOverlay';
 import { FlightEngine } from './sim/FlightEngine';
+import { createLogitechX56Preset, type HotasConfig, type HotasDiagnostics } from './sim/hotas';
 import type { AircraftType, LaunchMode, RunwayEndId, RunwaySpawnAction, TelemetrySnapshot } from './sim/types';
 
 const INITIAL_TELEMETRY: TelemetrySnapshot = {
@@ -46,6 +48,8 @@ const INITIAL_TELEMETRY: TelemetrySnapshot = {
   destroyedBuildings: 0,
   totalBuildings: 0,
   destroyedTrees: 0,
+  hotasConnected: false,
+  hotasLabel: null,
 };
 
 export default function App() {
@@ -55,6 +59,8 @@ export default function App() {
   const [started, setStarted] = useState(false);
   const [muted, setMuted] = useState(false);
   const [showKeybinds, setShowKeybinds] = useState(true);
+  const [hotasModalOpen, setHotasModalOpen] = useState(false);
+  const [hotasConfig, setHotasConfig] = useState<HotasConfig>(() => createLogitechX56Preset());
   const [webglError, setWebglError] = useState(false);
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot>(INITIAL_TELEMETRY);
 
@@ -69,6 +75,7 @@ export default function App() {
         onWebGLContextLost: () => setWebglError(true),
       });
       engineRef.current = engine;
+      setHotasConfig(engine.getHotasConfig());
     } catch {
       setWebglError(true);
     }
@@ -125,6 +132,53 @@ export default function App() {
   const handleRearmWeapons = useCallback(() => {
     engineRef.current?.rearmWeapons(false);
     engineRef.current?.focusCanvas();
+  }, []);
+
+  const handleOpenHotasSettings = useCallback(() => {
+    const engine = engineRef.current;
+    if (engine) {
+      setHotasConfig(engine.getHotasConfig());
+      engine.setHotasSettingsOpen(true);
+    }
+    setHotasModalOpen(true);
+  }, []);
+
+  const handleCloseHotasSettings = useCallback(() => {
+    setHotasModalOpen(false);
+    engineRef.current?.setHotasSettingsOpen(false);
+    if (started) {
+      engineRef.current?.focusCanvas();
+    }
+  }, [started]);
+
+  const handleChangeHotasConfig = useCallback((next: HotasConfig) => {
+    setHotasConfig(next);
+    engineRef.current?.updateHotasConfig(next);
+  }, []);
+
+  const handleApplyX56Preset = useCallback(() => {
+    const engine = engineRef.current;
+    if (engine) {
+      setHotasConfig(engine.applyLogitechX56Preset());
+    } else {
+      setHotasConfig(createLogitechX56Preset());
+    }
+  }, []);
+
+  const handleGetHotasDiagnostics = useCallback((): HotasDiagnostics => {
+    if (engineRef.current) {
+      return engineRef.current.getHotasDiagnostics();
+    }
+    return {
+      devices: [],
+      stickDevice: null,
+      throttleDevice: null,
+      stickRawAxes: [],
+      throttleRawAxes: [],
+      stickPressedButtons: [],
+      throttlePressedButtons: [],
+      processed: { roll: 0, pitch: 0, yaw: 0, throttlePct: null, throttleLocked: true },
+    };
   }, []);
 
   const handleToggleMute = useCallback(() => {
@@ -194,7 +248,10 @@ export default function App() {
       {!started && !webglError && (
         <LaunchOverlay
           aircraftType={telemetry.aircraftType}
+          hotasConnected={telemetry.hotasConnected}
+          hotasLabel={telemetry.hotasLabel}
           onSelectAircraft={handleSelectAircraft}
+          onOpenHotasSettings={handleOpenHotasSettings}
           onStart={handleStart}
         />
       )}
@@ -212,6 +269,7 @@ export default function App() {
           onFireRocket={handleFireRocket}
           onCannonFireChange={handleCannonFireChange}
           onRearmWeapons={handleRearmWeapons}
+          onOpenHotasSettings={handleOpenHotasSettings}
           onToggleMute={handleToggleMute}
           onToggleKeybinds={handleToggleKeybinds}
           onResetRunway={handleResetRunway}
@@ -219,6 +277,17 @@ export default function App() {
           onTeleportRunway={handleTeleportRunway}
           onSetThrottle={handleSetThrottle}
           onFocusCanvas={handleCanvasClick}
+        />
+      )}
+
+      {/* Logitech X56 H.O.T.A.S. & Joystick Calibration Modal */}
+      {hotasModalOpen && (
+        <HotasSettingsModal
+          config={hotasConfig}
+          getDiagnostics={handleGetHotasDiagnostics}
+          onChangeConfig={handleChangeHotasConfig}
+          onApplyX56Preset={handleApplyX56Preset}
+          onClose={handleCloseHotasSettings}
         />
       )}
     </main>

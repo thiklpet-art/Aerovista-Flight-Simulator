@@ -12,6 +12,7 @@ export interface ControlInputs {
   roll: number; // -1 (left bank) to +1 (right bank)
   yaw: number; // -1 (yaw left) to +1 (yaw right)
   throttleDelta: number; // -1, 0, +1
+  throttleTarget?: number | null; // 0..1 absolute physical throttle lever override
   brakes: boolean;
   flaps: boolean;
   gearDeployed: boolean;
@@ -94,6 +95,8 @@ export interface TelemetrySnapshot {
   destroyedBuildings: number;
   totalBuildings: number;
   destroyedTrees: number;
+  hotasConnected: boolean;
+  hotasLabel: string | null;
 }
 
 export interface RadarRingBlip {

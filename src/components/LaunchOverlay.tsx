@@ -1,27 +1,52 @@
-import { Plane, Play } from 'lucide-react';
+import { Gamepad2, Plane, Play } from 'lucide-react';
 import { AIRCRAFT_SPECS } from '../sim/aircraft';
 import type { AircraftType, LaunchMode } from '../sim/types';
 
 interface LaunchOverlayProps {
   aircraftType: AircraftType;
+  hotasConnected: boolean;
+  hotasLabel: string | null;
   onSelectAircraft: (type: AircraftType) => void;
+  onOpenHotasSettings: () => void;
   onStart: (mode: LaunchMode) => void;
 }
 
 const AIRCRAFT_OPTIONS: AircraftType[] = ['prop', 'jet737', 'f16'];
 
-export function LaunchOverlay({ aircraftType, onSelectAircraft, onStart }: LaunchOverlayProps) {
+export function LaunchOverlay({
+  aircraftType,
+  hotasConnected,
+  hotasLabel,
+  onSelectAircraft,
+  onOpenHotasSettings,
+  onStart,
+}: LaunchOverlayProps) {
   return (
     <div className="fixed inset-0 z-20 flex items-center justify-center p-4 bg-slate-950/42">
       <div className="hud-panel w-full max-w-xl rounded-xl p-6 sm:p-7 text-slate-100">
-        <div className="text-xs font-telemetry tracking-wider text-amber-400">
-          Runway 36 · Alpine Valley Airfield
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-xs font-telemetry tracking-wider text-amber-400">
+            Runway 36 · Alpine Valley Airfield
+          </div>
+          <button
+            type="button"
+            onClick={onOpenHotasSettings}
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-telemetry font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+              hotasConnected
+                ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+                : 'border-white/15 bg-slate-900/70 text-slate-200 hover:border-sky-400/50 hover:text-sky-200'
+            }`}
+          >
+            <Gamepad2 className={`w-3.5 h-3.5 ${hotasConnected ? 'text-emerald-300' : 'text-sky-300'}`} />
+            <span>{hotasConnected ? `${hotasLabel ?? 'HOTAS'} Ready` : 'Logitech X56 / HOTAS'}</span>
+          </button>
         </div>
+
         <h1 className="mt-1.5 font-display text-3xl sm:text-4xl font-bold tracking-tight text-white [text-wrap:balance]">
           AeroVista Flight Simulator
         </h1>
         <p className="mt-2 text-sm leading-relaxed text-slate-300">
-          6-DOF fixed-wing aerodynamics, two alpine runways, destructible valleys &amp; compounds, and three distinct aircraft.
+          6-DOF fixed-wing aerodynamics, two alpine runways, destructible valleys &amp; compounds, and Logitech X56 H.O.T.A.S. support.
         </p>
 
         {/* Aircraft Selector */}
@@ -87,19 +112,19 @@ export function LaunchOverlay({ aircraftType, onSelectAircraft, onStart }: Launc
         <div className="mt-5 pt-4 border-t border-white/12 grid grid-cols-2 gap-x-6 gap-y-2 text-xs text-slate-300">
           <div className="flex items-center justify-between gap-2">
             <span className="text-slate-400">Pitch Down / Up</span>
-            <span className="font-telemetry text-slate-100">W/S · ↑/↓</span>
+            <span className="font-telemetry text-slate-100">Stick Y · W/S</span>
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-slate-400">Roll Left / Right</span>
-            <span className="font-telemetry text-slate-100">A/D · ←/→</span>
+            <span className="font-telemetry text-slate-100">Stick X · A/D</span>
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-slate-400">Yaw / Rudder</span>
-            <span className="font-telemetry text-slate-100">Q / E</span>
+            <span className="font-telemetry text-slate-100">Twist · Q/E</span>
           </div>
           <div className="flex items-center justify-between gap-2">
-            <span className="text-slate-400">Throttle Up / Down</span>
-            <span className="font-telemetry text-slate-100">Shift/Ctrl · Z/X</span>
+            <span className="text-slate-400">Throttle Lever</span>
+            <span className="font-telemetry text-slate-100">X56 Thr · Shift/Ctrl</span>
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-slate-400">Flaps / Gear / Brakes</span>

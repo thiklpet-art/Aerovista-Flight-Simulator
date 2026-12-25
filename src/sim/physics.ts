@@ -436,6 +436,8 @@ export function stepFlightPhysics(
   // 1. Throttle & Engine spool-up
   if (inputs.throttleDelta !== 0) {
     state.throttle = THREE.MathUtils.clamp(state.throttle + inputs.throttleDelta * 0.72 * dt, 0, 1);
+  } else if (inputs.throttleTarget != null) {
+    state.throttle = THREE.MathUtils.clamp(inputs.throttleTarget, 0, 1);
   }
   state.engineRpm += (state.throttle - state.engineRpm) * Math.min(1, dt * spec.engineSpoolRate);
   state.flapsDeployed = inputs.flaps;

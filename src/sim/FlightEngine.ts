@@ -4,6 +4,13 @@ import { AIRCRAFT_SPECS, createAircraftModel, type AircraftModel } from './aircr
 import { FlightAudioEngine } from './audio';
 import { FlightEffectsManager } from './effects';
 import {
+  formatDeviceLabel,
+  HotasController,
+  type HotasConfig,
+  type HotasDiagnostics,
+  type HotasPollResult,
+} from './hotas';
+import {
   createInitialFlightState,
   FIXED_DT,
   resetFlightState,
@@ -65,6 +72,9 @@ export class FlightEngine {
   private weapons: FlightWeaponsManager;
   private state: FlightPhysicsState;
   private audio: FlightAudioEngine;
+  private hotas: HotasController;
+  private lastHotas: HotasPollResult;
+  private hotasSettingsOpen = false;
   private callbacks: FlightEngineCallbacks;
 
   private isSoftwareGl: boolean;
@@ -106,6 +116,8 @@ export class FlightEngine {
     this.callbacks = callbacks;
     this.isSoftwareGl = detectSoftwareWebGL();
     this.audio = new FlightAudioEngine();
+    this.hotas = new HotasController();
+    this.lastHotas = this.hotas.poll();
 
     // Renderer configured per Three.js studio rendering & software-WebGL standards
     this.renderer = new THREE.WebGLRenderer({
@@ -194,6 +206,8 @@ export class FlightEngine {
     window.addEventListener('keydown', this.handleKeyDown, { passive: false });
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('blur', this.handleWindowBlur);
+    window.addEventListener('gamepadconnected', this.handleGamepadConnected);
+    window.addEventListener('gamepaddisconnected', this.handleGamepadDisconnected);
     canvas.addEventListener('mousedown', this.handleCanvasMouseDown);
     window.addEventListener('mouseup', this.handleWindowMouseUp);
     canvas.addEventListener('webglcontextlost', this.handleContextLost);
@@ -227,6 +241,7 @@ export class FlightEngine {
     this.effects.reset();
     this.weapons.reset();
     this.world.resetDestruction();
+    this.hotas.lockThrottleUntilMove();
     this.rearmWeapons(true);
     this.aircraft.setCrashedVisual(false);
     this.aircraft.setMuzzleFlash(false);
@@ -304,6 +319,7 @@ export class FlightEngine {
     this.cannonFiringUi = false;
     this.cannonFiringMouse = false;
     this.muzzleFlashTimer = 0;
+    this.hotas.lockThrottleUntilMove();
     this.rearmWeapons(true);
     this.aircraft.snapLandingGear(this.gearState);
 
@@ -340,6 +356,7 @@ export class FlightEngine {
     this.cameraShake = 0;
     this.effects.reset();
     this.weapons.reset();
+    this.hotas.lockThrottleUntilMove();
     this.rearmWeapons(true);
     this.aircraft.setCrashedVisual(false);
     this.aircraft.setMuzzleFlash(false);
@@ -467,7 +484,36 @@ export class FlightEngine {
 
   public setThrottle(value: number): void {
     this.state.throttle = THREE.MathUtils.clamp(value, 0, 1);
+    this.hotas.lockThrottleUntilMove();
     this.emitTelemetry();
+  }
+
+  public getHotasConfig(): HotasConfig {
+    return this.hotas.getConfig();
+  }
+
+  public updateHotasConfig(config: HotasConfig): void {
+    this.hotas.updateConfig(config);
+    this.emitTelemetry();
+  }
+
+  public applyLogitechX56Preset(): HotasConfig {
+    const preset = this.hotas.applyLogitechX56Preset();
+    this.setEventMessage('Logitech X56 H.O.T.A.S. preset applied', 2.8);
+    this.emitTelemetry();
+    return preset;
+  }
+
+  public getHotasDiagnostics(): HotasDiagnostics {
+    return this.hotas.getDiagnostics();
+  }
+
+  public setHotasSettingsOpen(open: boolean): void {
+    this.hotasSettingsOpen = open;
+    if (open) {
+      this.cannonFiringUi = false;
+      this.cannonFiringMouse = false;
+    }
   }
 
   public isMuted(): boolean {
@@ -496,6 +542,25 @@ export class FlightEngine {
     this.keys.clear();
     this.cannonFiringUi = false;
     this.cannonFiringMouse = false;
+  };
+
+  private handleGamepadConnected = (e: GamepadEvent): void => {
+    this.lastHotas = this.hotas.poll();
+    this.hotas.lockThrottleUntilMove();
+    const label = formatDeviceLabel(e.gamepad.id);
+    if (this.started) {
+      this.setEventMessage(`Controller connected: ${label}`, 3.5);
+    }
+    this.emitTelemetry();
+  };
+
+  private handleGamepadDisconnected = (e: GamepadEvent): void => {
+    this.lastHotas = this.hotas.poll();
+    const label = formatDeviceLabel(e.gamepad.id);
+    if (this.started) {
+      this.setEventMessage(`Controller disconnected: ${label}`, 3.0);
+    }
+    this.emitTelemetry();
   };
 
   private handleCanvasMouseDown = (e: MouseEvent): void => {
@@ -554,23 +619,32 @@ export class FlightEngine {
 
   private readInputs(): ControlInputs {
     if (!this.started) {
-      return { pitch: 0, roll: 0, yaw: 0, throttleDelta: 0, brakes: false, flaps: false, gearDeployed: true };
+      return {
+        pitch: 0,
+        roll: 0,
+        yaw: 0,
+        throttleDelta: 0,
+        throttleTarget: null,
+        brakes: false,
+        flaps: false,
+        gearDeployed: true,
+      };
     }
 
     // W / ArrowUp = pitch nose down (push stick forward), S / ArrowDown = pitch nose up (pull stick back)
-    let pitch = 0;
-    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) pitch += 1;
-    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) pitch -= 1;
+    let kbPitch = 0;
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) kbPitch += 1;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) kbPitch -= 1;
 
     // A / ArrowLeft = roll left, D / ArrowRight = roll right
-    let roll = 0;
-    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) roll += 1;
-    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) roll -= 1;
+    let kbRoll = 0;
+    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) kbRoll += 1;
+    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) kbRoll -= 1;
 
     // Q = yaw left, E = yaw right
-    let yaw = 0;
-    if (this.keys.has('KeyE')) yaw += 1;
-    if (this.keys.has('KeyQ')) yaw -= 1;
+    let kbYaw = 0;
+    if (this.keys.has('KeyE')) kbYaw += 1;
+    if (this.keys.has('KeyQ')) kbYaw -= 1;
 
     // Shift / Z / + = throttle up, Ctrl / X / - = throttle down
     let throttleDelta = 0;
@@ -593,13 +667,23 @@ export class FlightEngine {
       throttleDelta -= 1;
     }
 
-    const brakes = this.keys.has('KeyB');
+    if (throttleDelta !== 0) {
+      this.hotas.lockThrottleUntilMove();
+    }
+
+    const useHotas = !this.hotasSettingsOpen && this.lastHotas.connected;
+    const pitch = THREE.MathUtils.clamp(kbPitch + (useHotas ? this.lastHotas.pitch : 0), -1, 1);
+    const roll = THREE.MathUtils.clamp(kbRoll + (useHotas ? this.lastHotas.roll : 0), -1, 1);
+    const yaw = THREE.MathUtils.clamp(kbYaw + (useHotas ? this.lastHotas.yaw : 0), -1, 1);
+    const throttleTarget = throttleDelta === 0 && useHotas ? this.lastHotas.throttleTarget : null;
+    const brakes = this.keys.has('KeyB') || (useHotas && this.lastHotas.brakesHeld);
 
     return {
       pitch,
       roll,
       yaw,
       throttleDelta,
+      throttleTarget,
       brakes,
       flaps: this.flapsState,
       gearDeployed: this.gearState,
@@ -872,6 +956,16 @@ export class FlightEngine {
       destroyedBuildings: destruction.destroyedBuildings,
       totalBuildings: destruction.totalBuildings,
       destroyedTrees: destruction.destroyedTrees,
+      hotasConnected: this.lastHotas.connected,
+      hotasLabel: this.lastHotas.connected
+        ? this.lastHotas.isX56Detected
+          ? this.lastHotas.stickConnected && this.lastHotas.throttleConnected
+            ? 'X56 HOTAS'
+            : this.lastHotas.stickConnected
+              ? 'X56 Stick'
+              : 'X56 Throttle'
+          : 'HOTAS'
+        : null,
     });
   }
 
@@ -906,6 +1000,20 @@ export class FlightEngine {
     const rawDt = Math.min(0.1, Math.max(0.001, (now - this.lastTimeMs) / 1000));
     this.lastTimeMs = now;
     this.elapsed += rawDt;
+
+    // Poll Logitech X56 H.O.T.A.S. / Gamepad API every frame
+    this.lastHotas = this.hotas.poll();
+
+    if (this.started && !this.hotasSettingsOpen && this.lastHotas.connected) {
+      if (this.lastHotas.gearPressed) this.toggleLandingGear();
+      if (this.lastHotas.flapsPressed) this.toggleFlaps();
+      if (this.lastHotas.cameraPressed) this.toggleCamera();
+      const specNow = AIRCRAFT_SPECS[this.aircraftType];
+      if (specNow.hasWeapons) {
+        if (this.lastHotas.rocketPressed) this.fireRocket();
+        if (this.lastHotas.rearmPressed) this.rearmWeapons(false);
+      }
+    }
 
     const inputs = this.readInputs();
 
@@ -974,7 +1082,11 @@ export class FlightEngine {
     const activeSpec = AIRCRAFT_SPECS[this.aircraftType];
     if (this.started && !this.state.crashed && activeSpec.hasWeapons) {
       const wantCannon =
-        this.keys.has('KeyV') || this.keys.has('KeyK') || this.cannonFiringUi || this.cannonFiringMouse;
+        this.keys.has('KeyV') ||
+        this.keys.has('KeyK') ||
+        this.cannonFiringUi ||
+        this.cannonFiringMouse ||
+        (!this.hotasSettingsOpen && this.lastHotas.cannonHeld);
       if (wantCannon && this.cannonCooldown <= 0) {
         if (this.ammoRemaining > 0) {
           this.ammoRemaining--;
@@ -1096,6 +1208,8 @@ export class FlightEngine {
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('blur', this.handleWindowBlur);
+    window.removeEventListener('gamepadconnected', this.handleGamepadConnected);
+    window.removeEventListener('gamepaddisconnected', this.handleGamepadDisconnected);
     window.removeEventListener('mouseup', this.handleWindowMouseUp);
     this.renderer.domElement.removeEventListener('mousedown', this.handleCanvasMouseDown);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);

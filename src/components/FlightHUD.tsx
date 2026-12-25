@@ -5,6 +5,7 @@ import {
   ChevronUp,
   Crosshair,
   Flame,
+  Gamepad2,
   Plane,
   RefreshCw,
   RotateCcw,
@@ -27,6 +28,7 @@ interface FlightHUDProps {
   onFireRocket: () => void;
   onCannonFireChange: (active: boolean) => void;
   onRearmWeapons: () => void;
+  onOpenHotasSettings: () => void;
   onToggleMute: () => void;
   onToggleKeybinds: () => void;
   onResetRunway: () => void;
@@ -68,6 +70,7 @@ export function FlightHUD({
   onFireRocket,
   onCannonFireChange,
   onRearmWeapons,
+  onOpenHotasSettings,
   onToggleMute,
   onToggleKeybinds,
   onResetRunway,
@@ -294,6 +297,20 @@ export function FlightHUD({
           >
             <RotateCcw className="w-3.5 h-3.5 text-slate-300" />
             <span>Reset</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenHotasSettings}
+            className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              telemetry.hotasConnected
+                ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/50 hover:bg-emerald-500/30'
+                : 'text-slate-200 hover:bg-white/10'
+            }`}
+            title="Logitech X56 H.O.T.A.S. & Joystick Settings"
+          >
+            <Gamepad2 className={`w-3.5 h-3.5 ${telemetry.hotasConnected ? 'text-emerald-300' : 'text-slate-300'}`} />
+            <span>{telemetry.hotasLabel ?? 'HOTAS'}</span>
           </button>
 
           <button
