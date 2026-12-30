@@ -4,7 +4,15 @@ import { HotasSettingsModal } from './components/HotasSettingsModal';
 import { LaunchOverlay } from './components/LaunchOverlay';
 import { FlightEngine } from './sim/FlightEngine';
 import { createLogitechX56Preset, type HotasConfig, type HotasDiagnostics } from './sim/hotas';
-import type { AircraftType, LaunchMode, RunwayEndId, RunwaySpawnAction, TelemetrySnapshot } from './sim/types';
+import type {
+  AircraftType,
+  AtcCommandId,
+  AutopilotSettings,
+  LaunchMode,
+  RunwayEndId,
+  RunwaySpawnAction,
+  TelemetrySnapshot,
+} from './sim/types';
 
 const INITIAL_TELEMETRY: TelemetrySnapshot = {
   aircraftType: 'prop',
@@ -31,6 +39,10 @@ const INITIAL_TELEMETRY: TelemetrySnapshot = {
   impactSinkFpm: 0,
   airframeDamage: 0,
   cameraMode: 'chase',
+  timeOfDay: 'day',
+  aircraftLightsOn: true,
+  rainIntensity: 0,
+  cloudCoverage: 0.48,
   ringsCleared: 0,
   totalRings: 12,
   activeRingIndex: 0,
@@ -50,6 +62,36 @@ const INITIAL_TELEMETRY: TelemetrySnapshot = {
   destroyedTrees: 0,
   hotasConnected: false,
   hotasLabel: null,
+  autopilot: {
+    engaged: false,
+    autoThrottle: true,
+    hdgHold: true,
+    altHold: true,
+    vsHold: false,
+    ilsMode: false,
+    ilsRunway: 'rwy36',
+    targetSpeedKt: 95,
+    targetHeadingDeg: 360,
+    targetAltitudeFt: 1500,
+    targetVsFpm: 700,
+    ilsPhase: 'OFF',
+    locDeviationDots: 0,
+    gsDeviationDots: 0,
+    ilsDistanceNm: 0,
+    ilsSignalValid: false,
+  },
+  atc: {
+    activeFrequency: '118.40 TWR',
+    clearanceStatus: 'Standing by on Valley Tower 118.40',
+    clearedRunway: null,
+    messages: [],
+  },
+  papi: {
+    runwayId: null,
+    whiteCount: 2,
+    glideAngleDeg: 3.0,
+    label: '2W 2R',
+  },
 };
 
 export default function App() {
@@ -59,6 +101,9 @@ export default function App() {
   const [started, setStarted] = useState(false);
   const [muted, setMuted] = useState(false);
   const [showKeybinds, setShowKeybinds] = useState(true);
+  const [showAutopilotPanel, setShowAutopilotPanel] = useState(false);
+  const [showAtcPanel, setShowAtcPanel] = useState(false);
+  const [showWeatherPanel, setShowWeatherPanel] = useState(false);
   const [hotasModalOpen, setHotasModalOpen] = useState(false);
   const [hotasConfig, setHotasConfig] = useState<HotasConfig>(() => createLogitechX56Preset());
   const [webglError, setWebglError] = useState(false);
@@ -86,11 +131,18 @@ export default function App() {
     };
   }, []);
 
-  // Keyboard shortcut 'H' to collapse/expand bottom keybind strip
+  // Keyboard shortcuts: 'H' keybind strip, 'U' ATC Radio drawer, 'M' Weather panel, 'A' auto-reveals Autopilot MCP panel
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!e.repeat && e.code === 'KeyH' && started) {
+      if (e.repeat || !started) return;
+      if (e.code === 'KeyH') {
         setShowKeybinds((prev) => !prev);
+      } else if (e.code === 'KeyU') {
+        setShowAtcPanel((prev) => !prev);
+      } else if (e.code === 'KeyM') {
+        setShowWeatherPanel((prev) => !prev);
+      } else if (e.code === 'KeyA') {
+        setShowAutopilotPanel(true);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -104,6 +156,61 @@ export default function App() {
 
   const handleToggleCamera = useCallback(() => {
     engineRef.current?.toggleCamera();
+    engineRef.current?.focusCanvas();
+  }, []);
+
+  const handleToggleTimeOfDay = useCallback(() => {
+    engineRef.current?.toggleTimeOfDay();
+    if (started) {
+      engineRef.current?.focusCanvas();
+    }
+  }, [started]);
+
+  const handleToggleAircraftLights = useCallback(() => {
+    engineRef.current?.toggleAircraftLights();
+    engineRef.current?.focusCanvas();
+  }, []);
+
+  const handleToggleAutopilotPanel = useCallback(() => {
+    setShowAutopilotPanel((prev) => !prev);
+    engineRef.current?.focusCanvas();
+  }, []);
+
+  const handleToggleAtcPanel = useCallback(() => {
+    setShowAtcPanel((prev) => !prev);
+    engineRef.current?.focusCanvas();
+  }, []);
+
+  const handleToggleWeatherPanel = useCallback(() => {
+    setShowWeatherPanel((prev) => !prev);
+    engineRef.current?.focusCanvas();
+  }, []);
+
+  const handleChangeRainIntensity = useCallback((value: number) => {
+    engineRef.current?.setRainIntensity(value);
+  }, []);
+
+  const handleChangeCloudCoverage = useCallback((value: number) => {
+    engineRef.current?.setCloudCoverage(value);
+  }, []);
+
+  const handleToggleAutopilotMaster = useCallback(() => {
+    engineRef.current?.toggleAutopilot();
+    engineRef.current?.focusCanvas();
+  }, []);
+
+  const handleUpdateAutopilot = useCallback((patch: Partial<AutopilotSettings>) => {
+    engineRef.current?.updateAutopilot(patch);
+    engineRef.current?.focusCanvas();
+  }, []);
+
+  const handleSyncAutopilot = useCallback(() => {
+    engineRef.current?.syncAutopilot();
+    engineRef.current?.focusCanvas();
+  }, []);
+
+  const handleSendAtcCommand = useCallback((cmd: AtcCommandId, runwayId: RunwayEndId) => {
+    engineRef.current?.sendAtcCommand(cmd, runwayId);
     engineRef.current?.focusCanvas();
   }, []);
 
@@ -248,9 +355,15 @@ export default function App() {
       {!started && !webglError && (
         <LaunchOverlay
           aircraftType={telemetry.aircraftType}
+          timeOfDay={telemetry.timeOfDay}
+          rainIntensity={telemetry.rainIntensity}
+          cloudCoverage={telemetry.cloudCoverage}
           hotasConnected={telemetry.hotasConnected}
           hotasLabel={telemetry.hotasLabel}
           onSelectAircraft={handleSelectAircraft}
+          onToggleTimeOfDay={handleToggleTimeOfDay}
+          onChangeRainIntensity={handleChangeRainIntensity}
+          onChangeCloudCoverage={handleChangeCloudCoverage}
           onOpenHotasSettings={handleOpenHotasSettings}
           onStart={handleStart}
         />
@@ -262,8 +375,22 @@ export default function App() {
           telemetry={telemetry}
           muted={muted}
           showKeybinds={showKeybinds}
+          showAutopilotPanel={showAutopilotPanel}
+          showAtcPanel={showAtcPanel}
+          showWeatherPanel={showWeatherPanel}
           onSelectAircraft={handleSelectAircraft}
           onToggleCamera={handleToggleCamera}
+          onToggleTimeOfDay={handleToggleTimeOfDay}
+          onToggleAircraftLights={handleToggleAircraftLights}
+          onToggleAutopilotPanel={handleToggleAutopilotPanel}
+          onToggleAtcPanel={handleToggleAtcPanel}
+          onToggleWeatherPanel={handleToggleWeatherPanel}
+          onChangeRainIntensity={handleChangeRainIntensity}
+          onChangeCloudCoverage={handleChangeCloudCoverage}
+          onToggleAutopilotMaster={handleToggleAutopilotMaster}
+          onUpdateAutopilot={handleUpdateAutopilot}
+          onSyncAutopilot={handleSyncAutopilot}
+          onSendAtcCommand={handleSendAtcCommand}
           onToggleFlaps={handleToggleFlaps}
           onToggleGear={handleToggleGear}
           onFireRocket={handleFireRocket}

@@ -6,6 +6,7 @@ export type CrashType = 'none' | 'terrain' | 'water' | 'building' | 'gear';
 export type RunwayEndId = 'rwy36' | 'rwy18' | 'rwy09' | 'rwy27';
 export type RunwaySpawnAction = 'takeoff' | 'approach' | 'flyby';
 export type AircraftType = 'prop' | 'jet737' | 'f16';
+export type TimeOfDay = 'day' | 'night';
 
 export interface ControlInputs {
   pitch: number; // -1 (nose down) to +1 (nose up)
@@ -53,6 +54,52 @@ export interface FlightPhysicsState {
   crashTimeSec: number;
 }
 
+export type IlsPhase = 'OFF' | 'ARM' | 'LOC' | 'GS' | 'FLARE' | 'ROLLOUT';
+export type AtcCommandId = 'takeoff' | 'ils_approach' | 'vectors' | 'go_around' | 'weather' | 'emergency';
+
+export interface AutopilotSettings {
+  engaged: boolean;
+  autoThrottle: boolean;
+  hdgHold: boolean;
+  altHold: boolean;
+  vsHold: boolean;
+  ilsMode: boolean;
+  ilsRunway: RunwayEndId;
+  targetSpeedKt: number;
+  targetHeadingDeg: number;
+  targetAltitudeFt: number;
+  targetVsFpm: number;
+}
+
+export interface AutopilotSnapshot extends AutopilotSettings {
+  ilsPhase: IlsPhase;
+  locDeviationDots: number;
+  gsDeviationDots: number;
+  ilsDistanceNm: number;
+  ilsSignalValid: boolean;
+}
+
+export interface AtcMessage {
+  id: number;
+  sender: 'PILOT' | 'ATC';
+  text: string;
+  time: string;
+}
+
+export interface AtcSnapshot {
+  activeFrequency: string;
+  clearanceStatus: string;
+  clearedRunway: RunwayEndId | null;
+  messages: AtcMessage[];
+}
+
+export interface PapiTelemetry {
+  runwayId: RunwayEndId | null;
+  whiteCount: number;
+  glideAngleDeg: number;
+  label: string;
+}
+
 export interface TelemetrySnapshot {
   aircraftType: AircraftType;
   airspeedKnots: number;
@@ -78,6 +125,10 @@ export interface TelemetrySnapshot {
   impactSinkFpm: number;
   airframeDamage: number;
   cameraMode: CameraMode;
+  timeOfDay: TimeOfDay;
+  aircraftLightsOn: boolean;
+  rainIntensity: number; // 0..1 (Dry -> Drizzle -> Rain -> Downpour -> Thunderstorm)
+  cloudCoverage: number; // 0..1 (Clear -> Few -> Scattered -> Broken -> Overcast)
   ringsCleared: number;
   totalRings: number;
   activeRingIndex: number;
@@ -97,6 +148,9 @@ export interface TelemetrySnapshot {
   destroyedTrees: number;
   hotasConnected: boolean;
   hotasLabel: string | null;
+  autopilot: AutopilotSnapshot;
+  atc: AtcSnapshot;
+  papi: PapiTelemetry;
 }
 
 export interface RadarRingBlip {

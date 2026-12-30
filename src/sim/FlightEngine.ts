@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { AIRCRAFT_SPECS, createAircraftModel, type AircraftModel } from './aircraft';
+import { AtcRadioController } from './atc';
 import { FlightAudioEngine } from './audio';
+import { AutopilotController } from './autopilot';
 import { FlightEffectsManager } from './effects';
 import {
   formatDeviceLabel,
@@ -17,16 +19,21 @@ import {
   spawnFlightAtRunway,
   stepFlightPhysics,
 } from './physics';
+import { createFlightPostProcessor, type FlightPostProcessor } from './postProcessing';
 import { isOnSecondRunway, RUNWAY_END_PRESETS, surfaceHeightAt } from './terrain';
 import type {
   AircraftType,
+  AtcCommandId,
+  AutopilotSettings,
   CameraMode,
   ControlInputs,
   FlightPhysicsState,
   LaunchMode,
+  PapiTelemetry,
   RunwayEndId,
   RunwaySpawnAction,
   TelemetrySnapshot,
+  TimeOfDay,
 } from './types';
 import { FlightWeaponsManager } from './weapons';
 import { createWorld, HORIZON_FOG_COLOR, type WorldHandles } from './world';
@@ -40,6 +47,27 @@ const _cockpitPos = new THREE.Vector3();
 const _cockpitLook = new THREE.Vector3();
 const _toRing = new THREE.Vector3();
 const _sunOffset = new THREE.Vector3();
+const _sunDirBlend = new THREE.Vector3();
+const _lookEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+const _lookQuat = new THREE.Quaternion();
+const _orbitForward = new THREE.Vector3();
+
+// Day / Night lighting & atmosphere transition palettes
+const DAY_SUN_COLOR = new THREE.Color(0xfff3d6);
+const NIGHT_MOON_COLOR = new THREE.Color(0x9bb8e8);
+const DAY_HEMI_SKY = new THREE.Color(0x98ccf8);
+const NIGHT_HEMI_SKY = new THREE.Color(0x1e355c);
+const DAY_HEMI_GROUND = new THREE.Color(0x4f6845);
+const NIGHT_HEMI_GROUND = new THREE.Color(0x0d1522);
+const DAY_FOG_COLOR = new THREE.Color(HORIZON_FOG_COLOR);
+const NIGHT_FOG_COLOR = new THREE.Color(0x0a1326);
+const DAY_CLOUD_FOG_COLOR = new THREE.Color(0xeaf2fa);
+const NIGHT_CLOUD_FOG_COLOR = new THREE.Color(0x1d2d47);
+const STORM_DAY_FOG_COLOR = new THREE.Color(0x6d7f92);
+const STORM_NIGHT_FOG_COLOR = new THREE.Color(0x080f1c);
+const STORM_SUN_COLOR = new THREE.Color(0x9fb0c4);
+const STORM_HEMI_SKY = new THREE.Color(0x5b6d82);
+const LIGHTNING_LIGHT_COLOR = new THREE.Color(0xcce2ff);
 
 function detectSoftwareWebGL(): boolean {
   try {
@@ -65,13 +93,17 @@ export class FlightEngine {
   private renderer: THREE.WebGLRenderer;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
+  private hemiLight: THREE.HemisphereLight;
   private sunLight: THREE.DirectionalLight;
+  private postProcessor: FlightPostProcessor;
   private world: WorldHandles;
   private aircraft: AircraftModel;
   private effects: FlightEffectsManager;
   private weapons: FlightWeaponsManager;
   private state: FlightPhysicsState;
   private audio: FlightAudioEngine;
+  private autopilot: AutopilotController;
+  private atc: AtcRadioController;
   private hotas: HotasController;
   private lastHotas: HotasPollResult;
   private hotasSettingsOpen = false;
@@ -80,10 +112,24 @@ export class FlightEngine {
   private isSoftwareGl: boolean;
   private aircraftType: AircraftType = 'prop';
   private cameraMode: CameraMode = 'chase';
+  private timeOfDay: TimeOfDay = 'day';
+  private nightFactor = 0;
+  private aircraftLightsOn = true;
+  private rainIntensity = 0; // 0..1 live weather / rain slider
+  private cloudCoverage = 0.48; // 0..1 live cloud coverage slider
+  private lightningFlash = 0;
+  private latestPapi: PapiTelemetry = { runwayId: null, whiteCount: 2, glideAngleDeg: 3.0, label: '2W 2R' };
   private chaseCamPos = new THREE.Vector3(0, 6, 260);
   private chaseCamVel = new THREE.Vector3();
   private chaseLookAt = new THREE.Vector3(0, 2, 230);
   private cameraShake = 0;
+
+  // Right-Mouse-Button (RMB) Free-Look Camera State
+  private rmbLookActive = false;
+  private rmbLastX = 0;
+  private rmbLastY = 0;
+  private lookYawOffset = 0;
+  private lookPitchOffset = 0;
 
   private activeRingIndex = 0;
   private ringsCleared = 0;
@@ -108,6 +154,9 @@ export class FlightEngine {
   private elapsed = 0;
   private physicsAccumulator = 0;
   private telemetryTimer = 0;
+  private cloudImmersion = 0;
+  private baseFogColor = new THREE.Color(HORIZON_FOG_COLOR);
+  private cloudFogColor = new THREE.Color(0xeaf2fa);
 
   private envRT: THREE.WebGLRenderTarget | null = null;
 
@@ -116,6 +165,8 @@ export class FlightEngine {
     this.callbacks = callbacks;
     this.isSoftwareGl = detectSoftwareWebGL();
     this.audio = new FlightAudioEngine();
+    this.autopilot = new AutopilotController();
+    this.atc = new AtcRadioController();
     this.hotas = new HotasController();
     this.lastHotas = this.hotas.poll();
 
@@ -155,9 +206,9 @@ export class FlightEngine {
     const aspect = (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight);
     this.camera = new THREE.PerspectiveCamera(62, aspect, 0.15, 4200);
 
-    // Warm Sunlight + Cool Sky/Ground Hemisphere Lighting Rig
-    const hemiLight = new THREE.HemisphereLight(0x98ccf8, 0x4f6845, 0.88);
-    this.scene.add(hemiLight);
+    // Warm Sunlight + Cool Sky/Ground Hemisphere Lighting Rig (interpolated dynamically for Night Mode)
+    this.hemiLight = new THREE.HemisphereLight(0x98ccf8, 0x4f6845, 0.88);
+    this.scene.add(this.hemiLight);
 
     const sunLight = new THREE.DirectionalLight(0xfff3d6, 2.25);
     sunLight.castShadow = !this.isSoftwareGl;
@@ -177,21 +228,34 @@ export class FlightEngine {
 
     // Build World & Aircraft
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
-    this.world = createWorld(maxAniso);
+    this.world = createWorld(maxAniso, this.isSoftwareGl);
     this.scene.add(this.world.group);
 
     this.aircraft = createAircraftModel(this.aircraftType, this.isSoftwareGl);
     this.scene.add(this.aircraft.root);
     this.scene.add(this.aircraft.contactShadow);
 
-    this.effects = new FlightEffectsManager();
+    this.effects = new FlightEffectsManager(this.world.sunDirection, HORIZON_FOG_COLOR, this.isSoftwareGl);
     this.scene.add(this.effects.group);
 
     this.weapons = new FlightWeaponsManager();
     this.scene.add(this.weapons.group);
 
+    // HDR Emissive Bloom + Velocity/Rotation Aviation Motion Blur Composer
+    const initW = container.clientWidth || window.innerWidth;
+    const initH = Math.max(1, container.clientHeight || window.innerHeight);
+    this.postProcessor = createFlightPostProcessor(
+      this.renderer,
+      this.scene,
+      this.camera,
+      initW,
+      initH,
+      this.isSoftwareGl,
+    );
+
     // Initial Flight State on Runway 36
     this.state = createInitialFlightState('runway', this.aircraftType);
+    this.autopilot.reset(this.state);
     this.audio.setAircraftType(this.aircraftType);
     this.rearmWeapons(true);
     this.syncAircraftTransform();
@@ -209,6 +273,8 @@ export class FlightEngine {
     window.addEventListener('gamepadconnected', this.handleGamepadConnected);
     window.addEventListener('gamepaddisconnected', this.handleGamepadDisconnected);
     canvas.addEventListener('mousedown', this.handleCanvasMouseDown);
+    canvas.addEventListener('contextmenu', this.handleContextMenu);
+    window.addEventListener('mousemove', this.handleWindowMouseMove);
     window.addEventListener('mouseup', this.handleWindowMouseUp);
     canvas.addEventListener('webglcontextlost', this.handleContextLost);
 
@@ -236,11 +302,17 @@ export class FlightEngine {
     this.keys.clear();
     this.cannonFiringUi = false;
     this.cannonFiringMouse = false;
+    this.rmbLookActive = false;
+    this.lookYawOffset = 0;
+    this.lookPitchOffset = 0;
     this.muzzleFlashTimer = 0;
     this.cameraShake = 0;
+    this.cloudImmersion = 0;
     this.effects.reset();
     this.weapons.reset();
     this.world.resetDestruction();
+    this.autopilot.reset(this.state);
+    this.atc.reset();
     this.hotas.lockThrottleUntilMove();
     this.rearmWeapons(true);
     this.aircraft.setCrashedVisual(false);
@@ -352,10 +424,16 @@ export class FlightEngine {
     this.keys.clear();
     this.cannonFiringUi = false;
     this.cannonFiringMouse = false;
+    this.rmbLookActive = false;
+    this.lookYawOffset = 0;
+    this.lookPitchOffset = 0;
     this.muzzleFlashTimer = 0;
     this.cameraShake = 0;
     this.effects.reset();
     this.weapons.reset();
+    this.autopilot.reset(this.state);
+    this.autopilot.setIlsRunway(runwayId);
+    this.atc.reset();
     this.hotas.lockThrottleUntilMove();
     this.rearmWeapons(true);
     this.aircraft.setCrashedVisual(false);
@@ -401,8 +479,99 @@ export class FlightEngine {
 
   public toggleFlaps(): void {
     this.flapsState = !this.flapsState;
-    this.audio.playClick();
+    this.audio.playFlapActuation(this.flapsState);
     this.setEventMessage(this.flapsState ? 'Flaps deployed (20°)' : 'Flaps retracted (UP)', 2.0);
+    this.emitTelemetry();
+  }
+
+  public toggleTimeOfDay(): void {
+    this.audio.unlock();
+    this.timeOfDay = this.timeOfDay === 'day' ? 'night' : 'day';
+    if (this.timeOfDay === 'night') {
+      this.aircraftLightsOn = true;
+    }
+    this.audio.playClick();
+    this.setEventMessage(
+      this.timeOfDay === 'night'
+        ? 'Night Mode active — Aircraft exterior & landing lights ON (L to toggle)'
+        : 'Daylight Mode active',
+      3.0,
+    );
+    this.emitTelemetry();
+  }
+
+  public toggleAircraftLights(): void {
+    this.audio.unlock();
+    this.aircraftLightsOn = !this.aircraftLightsOn;
+    this.audio.playClick();
+    this.setEventMessage(
+      this.aircraftLightsOn ? 'Aircraft exterior & landing lights ON' : 'Aircraft exterior lights OFF',
+      2.4,
+    );
+    this.emitTelemetry();
+  }
+
+  public toggleAutopilot(): void {
+    this.audio.unlock();
+    const res = this.autopilot.toggleMaster(this.state);
+    this.audio.playAutopilotTone(res.engaged);
+    this.setEventMessage(res.message, 3.6);
+    this.emitTelemetry();
+  }
+
+  public updateAutopilot(patch: Partial<AutopilotSettings>): void {
+    this.audio.unlock();
+    const wasEngaged = this.autopilot.isEngaged();
+    this.autopilot.updateSettings(patch, this.state);
+    const nowEngaged = this.autopilot.isEngaged();
+    if (wasEngaged !== nowEngaged) {
+      this.audio.playAutopilotTone(nowEngaged);
+    } else {
+      this.audio.playClick();
+    }
+    if (patch.ilsMode === true) {
+      const rwy = RUNWAY_END_PRESETS[this.autopilot.getIlsRunway()];
+      this.setEventMessage(`ILS Autoland ARMED — ${rwy.airport} ${rwy.label} (3.0° GS & LOC)`, 3.8);
+    }
+    this.emitTelemetry();
+  }
+
+  public syncAutopilot(): void {
+    this.audio.unlock();
+    this.autopilot.syncToCurrentFlight(this.state);
+    this.audio.playClick();
+    this.setEventMessage('Autopilot SPD / HDG / ALT synced to current flight state', 2.4);
+    this.emitTelemetry();
+  }
+
+  public setRainIntensity(value: number): void {
+    this.audio.unlock();
+    this.rainIntensity = THREE.MathUtils.clamp(value, 0, 1);
+    this.emitTelemetry();
+  }
+
+  public setCloudCoverage(value: number): void {
+    this.cloudCoverage = THREE.MathUtils.clamp(value, 0, 1);
+    this.emitTelemetry();
+  }
+
+  public sendAtcCommand(cmd: AtcCommandId, runwayId?: RunwayEndId): void {
+    this.audio.unlock();
+    const targetRwy = runwayId ?? this.autopilot.getIlsRunway();
+    this.audio.playAtcRadioBeep();
+    const res = this.atc.executeCommand(
+      cmd,
+      this.state,
+      targetRwy,
+      this.timeOfDay,
+      this.audio.isMuted(),
+      this.rainIntensity,
+      this.cloudCoverage,
+    );
+    if (res.clearedRunway) {
+      this.autopilot.setIlsRunway(res.clearedRunway);
+    }
+    this.setEventMessage(res.eventMessage, 4.6);
     this.emitTelemetry();
   }
 
@@ -479,6 +648,7 @@ export class FlightEngine {
     this.audio.unlock();
     const next = !this.audio.isMuted();
     this.audio.setMuted(next);
+    this.atc.setVoiceEnabled(!next);
     return next;
   }
 
@@ -531,6 +701,7 @@ export class FlightEngine {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    this.postProcessor.setSize(w, h);
   };
 
   private handleContextLost = (e: Event): void => {
@@ -538,10 +709,16 @@ export class FlightEngine {
     this.callbacks.onWebGLContextLost?.();
   };
 
+  private handleContextMenu = (e: MouseEvent): void => {
+    e.preventDefault();
+  };
+
   private handleWindowBlur = (): void => {
     this.keys.clear();
     this.cannonFiringUi = false;
     this.cannonFiringMouse = false;
+    this.rmbLookActive = false;
+    this.renderer.domElement.style.cursor = '';
   };
 
   private handleGamepadConnected = (e: GamepadEvent): void => {
@@ -564,14 +741,56 @@ export class FlightEngine {
   };
 
   private handleCanvasMouseDown = (e: MouseEvent): void => {
+    if (e.button === 2) {
+      e.preventDefault();
+      this.rmbLookActive = true;
+      this.rmbLastX = e.clientX;
+      this.rmbLastY = e.clientY;
+      this.renderer.domElement.style.cursor = 'grabbing';
+      return;
+    }
     if (e.button !== 0 || !this.started || this.state.crashed) return;
     if (AIRCRAFT_SPECS[this.aircraftType].hasWeapons) {
       this.cannonFiringMouse = true;
     }
   };
 
-  private handleWindowMouseUp = (): void => {
-    this.cannonFiringMouse = false;
+  private handleWindowMouseMove = (e: MouseEvent): void => {
+    if (!this.rmbLookActive) return;
+    // If right mouse button was released outside viewport, stop looking cleanly
+    if ((e.buttons & 2) === 0) {
+      this.rmbLookActive = false;
+      this.renderer.domElement.style.cursor = '';
+      return;
+    }
+    const dx = e.clientX - this.rmbLastX;
+    const dy = e.clientY - this.rmbLastY;
+    this.rmbLastX = e.clientX;
+    this.rmbLastY = e.clientY;
+
+    const sensitivity = 0.0052;
+    this.lookYawOffset -= dx * sensitivity;
+    this.lookPitchOffset -= dy * sensitivity;
+
+    if (this.cameraMode === 'cockpit') {
+      this.lookYawOffset = THREE.MathUtils.clamp(this.lookYawOffset, -2.15, 2.15);
+      this.lookPitchOffset = THREE.MathUtils.clamp(this.lookPitchOffset, -0.62, 1.02);
+    } else {
+      // Full 360-degree yaw orbit around aircraft in Chase / Preview view
+      if (this.lookYawOffset > Math.PI) this.lookYawOffset -= Math.PI * 2;
+      if (this.lookYawOffset < -Math.PI) this.lookYawOffset += Math.PI * 2;
+      this.lookPitchOffset = THREE.MathUtils.clamp(this.lookPitchOffset, -0.58, 1.08);
+    }
+  };
+
+  private handleWindowMouseUp = (e: MouseEvent): void => {
+    if (e.button === 2) {
+      this.rmbLookActive = false;
+      this.renderer.domElement.style.cursor = '';
+    }
+    if (e.button === 0) {
+      this.cannonFiringMouse = false;
+    }
   };
 
   private handleKeyDown = (e: KeyboardEvent): void => {
@@ -588,10 +807,23 @@ export class FlightEngine {
       e.preventDefault();
     }
 
+    if (!e.repeat) {
+      if (code === 'KeyN') {
+        this.toggleTimeOfDay();
+        return;
+      }
+      if (code === 'KeyL') {
+        this.toggleAircraftLights();
+        return;
+      }
+    }
+
     if (!this.started) return;
 
     if (!e.repeat) {
-      if (code === 'KeyF') {
+      if (code === 'KeyA') {
+        this.toggleAutopilot();
+      } else if (code === 'KeyF') {
         this.toggleFlaps();
       } else if (code === 'KeyG') {
         this.toggleLandingGear();
@@ -636,10 +868,10 @@ export class FlightEngine {
     if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) kbPitch += 1;
     if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) kbPitch -= 1;
 
-    // A / ArrowLeft = roll left, D / ArrowRight = roll right
+    // ArrowLeft = roll left, ArrowRight / D = roll right (A is bound to Autopilot toggle)
     let kbRoll = 0;
-    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) kbRoll += 1;
-    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) kbRoll -= 1;
+    if (this.keys.has('ArrowRight') || this.keys.has('KeyD')) kbRoll += 1;
+    if (this.keys.has('ArrowLeft')) kbRoll -= 1;
 
     // Q = yaw left, E = yaw right
     let kbYaw = 0;
@@ -741,8 +973,9 @@ export class FlightEngine {
     const shadowScale = 1 + agl * 0.035;
     this.aircraft.contactShadow.scale.setScalar(shadowScale);
 
-    // Keep directional sun shadow camera centered on the aircraft
-    _sunOffset.copy(this.world.sunDirection).multiplyScalar(140);
+    // Keep directional sun/moon shadow camera centered on the aircraft
+    _sunDirBlend.copy(this.world.sunDirection).lerp(this.world.moonDirection, this.nightFactor).normalize();
+    _sunOffset.copy(_sunDirBlend).multiplyScalar(140);
     this.sunLight.position.copy(this.state.position).add(_sunOffset);
     this.sunLight.target.position.copy(this.state.position);
     this.sunLight.target.updateMatrixWorld();
@@ -777,12 +1010,21 @@ export class FlightEngine {
       this.camera.updateProjectionMatrix();
     }
 
+    // Smoothly return free-look camera to aligned forward view when Right Mouse Button is released
+    if (!this.rmbLookActive) {
+      this.lookYawOffset = THREE.MathUtils.damp(this.lookYawOffset, 0, 7.5, dt);
+      this.lookPitchOffset = THREE.MathUtils.damp(this.lookPitchOffset, 0, 7.5, dt);
+      if (Math.abs(this.lookYawOffset) < 0.0005) this.lookYawOffset = 0;
+      if (Math.abs(this.lookPitchOffset) < 0.0005) this.lookPitchOffset = 0;
+    }
+
     if (!this.started) {
-      // Gentle scenic pre-flight orbit around the parked aircraft on Runway 36
-      const angle = this.elapsed * 0.16;
+      // Scenic pre-flight orbit (with live RMB drag override)
+      const angle = this.elapsed * 0.16 + this.lookYawOffset;
+      const pitchBoost = this.lookPitchOffset * spec.orbitRadius * 0.45;
       this.camera.position.set(
         this.state.position.x + Math.sin(angle) * spec.orbitRadius,
-        this.state.position.y + spec.orbitHeight + Math.sin(this.elapsed * 0.35) * 0.45,
+        Math.max(1.5, this.state.position.y + spec.orbitHeight + Math.sin(this.elapsed * 0.35) * 0.45 + pitchBoost),
         this.state.position.z + Math.cos(angle) * spec.orbitRadius,
       );
       this.camera.up.set(0, 1, 0);
@@ -791,12 +1033,12 @@ export class FlightEngine {
     }
 
     if (this.state.crashed) {
-      const orbitAngle = this.state.crashTimeSec * 0.24 + 0.6;
+      const orbitAngle = this.state.crashTimeSec * 0.24 + 0.6 + this.lookYawOffset;
       const baseDist = this.aircraftType === 'jet737' ? 30 : 20;
       const dist = baseDist + Math.min(10, this.state.crashTimeSec * 1.4);
       _camTargetPos.set(
         this.state.position.x + Math.sin(orbitAngle) * dist,
-        this.state.position.y + (this.aircraftType === 'jet737' ? 10.5 : 7.5),
+        this.state.position.y + (this.aircraftType === 'jet737' ? 10.5 : 7.5) + this.lookPitchOffset * 10,
         this.state.position.z + Math.cos(orbitAngle) * dist,
       );
       const minY = surfaceHeightAt(_camTargetPos.x, _camTargetPos.z) + 2.5;
@@ -823,8 +1065,15 @@ export class FlightEngine {
         .set(spec.cockpitEye[0], spec.cockpitEye[1], spec.cockpitEye[2])
         .applyQuaternion(this.state.quaternion)
         .add(this.state.position);
+
+      // Rotate local pilot head look direction when holding Right Mouse Button
+      _lookEuler.set(this.lookPitchOffset, this.lookYawOffset, 0, 'YXZ');
+      _lookQuat.setFromEuler(_lookEuler);
+      _camOffset.set(spec.cockpitEye[0], spec.cockpitEye[1], spec.cockpitEye[2]);
       _cockpitLook
-        .set(0, spec.cockpitEye[1] - 0.14, -spec.cockpitLookAhead)
+        .set(0, -0.14, -spec.cockpitLookAhead)
+        .applyQuaternion(_lookQuat)
+        .add(_camOffset)
         .applyQuaternion(this.state.quaternion)
         .add(this.state.position);
       _camUp.set(0, 1, 0).applyQuaternion(this.state.quaternion);
@@ -839,8 +1088,44 @@ export class FlightEngine {
       return;
     }
 
-    // Smooth spring-damped Chase Camera (second-order spring physics)
+    // Smooth Chase Camera with Right-Mouse-Button 360-degree Free-Look Orbit
     const speedLag = THREE.MathUtils.clamp(this.state.airspeedMs * 0.055, 0, 5.2);
+    const hasFreeLook = Math.abs(this.lookYawOffset) > 0.002 || Math.abs(this.lookPitchOffset) > 0.002;
+    const clampedDt = Math.min(dt, 0.05);
+
+    if (hasFreeLook) {
+      const orbitDist = Math.hypot(spec.chaseOffset[1], spec.chaseOffset[2] + speedLag);
+      const basePitch = Math.atan2(spec.chaseOffset[1], spec.chaseOffset[2] + speedLag);
+      const orbitPitch = THREE.MathUtils.clamp(basePitch + this.lookPitchOffset, -0.42, 1.28);
+      _orbitForward.set(0, 0, -1).applyQuaternion(this.state.quaternion);
+      const baseYaw = Math.atan2(-_orbitForward.x, -_orbitForward.z);
+      const orbitYaw = baseYaw + this.lookYawOffset;
+
+      const cosP = Math.cos(orbitPitch);
+      _camTargetPos.set(
+        this.state.position.x + Math.sin(orbitYaw) * cosP * orbitDist,
+        this.state.position.y + Math.sin(orbitPitch) * orbitDist + 0.6,
+        this.state.position.z + Math.cos(orbitYaw) * cosP * orbitDist,
+      );
+      const terrainFloor = surfaceHeightAt(_camTargetPos.x, _camTargetPos.z) + 1.5;
+      if (_camTargetPos.y < terrainFloor) _camTargetPos.y = terrainFloor;
+
+      this.chaseCamPos.x = THREE.MathUtils.damp(this.chaseCamPos.x, _camTargetPos.x, 18, clampedDt);
+      this.chaseCamPos.y = THREE.MathUtils.damp(this.chaseCamPos.y, _camTargetPos.y, 18, clampedDt);
+      this.chaseCamPos.z = THREE.MathUtils.damp(this.chaseCamPos.z, _camTargetPos.z, 18, clampedDt);
+      this.chaseCamVel.set(0, 0, 0);
+
+      this.chaseLookAt.x = THREE.MathUtils.damp(this.chaseLookAt.x, this.state.position.x, 16, clampedDt);
+      this.chaseLookAt.y = THREE.MathUtils.damp(this.chaseLookAt.y, this.state.position.y + 0.8, 16, clampedDt);
+      this.chaseLookAt.z = THREE.MathUtils.damp(this.chaseLookAt.z, this.state.position.z, 16, clampedDt);
+
+      this.camera.up.set(0, 1, 0);
+      this.camera.position.copy(this.chaseCamPos);
+      this.camera.lookAt(this.chaseLookAt);
+      return;
+    }
+
+    // Standard second-order spring-damped Chase Camera
     _camOffset
       .set(spec.chaseOffset[0], spec.chaseOffset[1], spec.chaseOffset[2] + speedLag)
       .applyQuaternion(this.state.quaternion);
@@ -857,7 +1142,6 @@ export class FlightEngine {
     const ay = (_camTargetPos.y - this.chaseCamPos.y) * stiffness - this.chaseCamVel.y * damping;
     const az = (_camTargetPos.z - this.chaseCamPos.z) * stiffness - this.chaseCamVel.z * damping;
 
-    const clampedDt = Math.min(dt, 0.05);
     this.chaseCamVel.x += ax * clampedDt;
     this.chaseCamVel.y += ay * clampedDt;
     this.chaseCamVel.z += az * clampedDt;
@@ -934,6 +1218,10 @@ export class FlightEngine {
       impactSinkFpm: this.state.impactSinkFpm,
       airframeDamage: this.state.airframeDamage,
       cameraMode: this.cameraMode,
+      timeOfDay: this.timeOfDay,
+      aircraftLightsOn: this.aircraftLightsOn,
+      rainIntensity: this.rainIntensity,
+      cloudCoverage: this.cloudCoverage,
       ringsCleared: this.ringsCleared,
       totalRings: this.world.rings.length,
       activeRingIndex: this.activeRingIndex,
@@ -966,6 +1254,9 @@ export class FlightEngine {
               : 'X56 Throttle'
           : 'HOTAS'
         : null,
+      autopilot: this.autopilot.getSnapshot(),
+      atc: this.atc.getSnapshot(),
+      papi: this.latestPapi,
     });
   }
 
@@ -1015,15 +1306,38 @@ export class FlightEngine {
       }
     }
 
-    const inputs = this.readInputs();
+    const manualInputs = this.readInputs();
+    let effectiveInputs = manualInputs;
 
-    // Fixed timestep 6-DOF physics accumulator (dt = 1/60)
+    // Fixed timestep 6-DOF physics accumulator (dt = 1/60) with Autopilot / ILS Flight Director
     if (this.started) {
       this.physicsAccumulator = Math.min(this.physicsAccumulator + rawDt, FIXED_DT * 5);
       while (this.physicsAccumulator >= FIXED_DT) {
-        const res = stepFlightPhysics(this.state, inputs, FIXED_DT);
+        const apStep = this.autopilot.computeInputs(this.state, manualInputs, FIXED_DT);
+        effectiveInputs = apStep.inputs;
+
+        if (apStep.requestFlaps && !this.flapsState) {
+          this.flapsState = true;
+          effectiveInputs.flaps = true;
+          this.audio.playFlapActuation(true);
+          this.setEventMessage('ILS Autoland: Flaps deployed (20°)', 2.4);
+        }
+        if (apStep.requestGear && !this.gearState && AIRCRAFT_SPECS[this.aircraftType].hasRetractableGear) {
+          this.gearState = true;
+          this.state.gearDeployed = true;
+          effectiveInputs.gearDeployed = true;
+          this.audio.playGearActuation(true);
+          this.setEventMessage('ILS Autoland: Landing Gear extending (DOWN & LOCKED)', 2.6);
+        }
+        if (apStep.eventMessage) {
+          this.audio.playAutopilotTone(false);
+          this.setEventMessage(apStep.eventMessage, 4.5);
+        }
+
+        const res = stepFlightPhysics(this.state, effectiveInputs, FIXED_DT);
 
         if (res.justCrashed) {
+          this.autopilot.disengage();
           this.aircraft.setCrashedVisual(true);
           this.aircraft.setCockpitViewMode(false);
           this.effects.spawnCrashBurst(
@@ -1067,6 +1381,15 @@ export class FlightEngine {
         }
         this.physicsAccumulator -= FIXED_DT;
       }
+
+      // Passive ATC Tower callouts on short final & landing rollout
+      const autoAtcMsg = this.atc.checkAutoCallouts(this.state, this.audio.isMuted());
+      if (autoAtcMsg) {
+        this.audio.playAtcRadioBeep();
+        this.setEventMessage(autoAtcMsg, 4.4);
+      }
+    } else {
+      this.autopilot.updateIlsReceiver(this.state);
     }
 
     // Decay impact camera shake smoothly
@@ -1141,12 +1464,25 @@ export class FlightEngine {
       this.setEventMessage(`Rocket blast cleared ${weaponEvents.destroyedTrees} trees`, 2.4);
     }
 
-    // Emit rising smoke from crashed aircraft & smoldering destroyed ruins, then update particles/debris
+    // Emit rising smoke from crashed aircraft, smoldering ruins, plus live GPU wingtip contrails & jet exhaust
     if (this.state.crashed) {
       this.effects.emitWreckSmoke(this.state.position, rawDt, this.state.crashType === 'water');
     }
     this.effects.emitRuinSmoke(this.world.getSmokingRuins(), rawDt);
-    this.effects.update(rawDt);
+    if (this.started) {
+      this.effects.emitAircraftTrails(
+        this.aircraftType,
+        this.state.position,
+        this.state.quaternion,
+        this.state.velocity,
+        this.state.airspeedKnots,
+        this.state.gForce,
+        this.state.engineRpm,
+        this.state.onGround,
+        this.state.crashed,
+        rawDt,
+      );
+    }
 
     // Event banner countdown
     if (this.eventMessageTimer > 0) {
@@ -1156,34 +1492,136 @@ export class FlightEngine {
       }
     }
 
-    // Update Aircraft & World Visuals
+    // Smooth Day / Night + Rain / Overcast + Storm Lightning lighting & horizon fog transition
+    const targetNight = this.timeOfDay === 'night' ? 1 : 0;
+    this.nightFactor = THREE.MathUtils.damp(this.nightFactor, targetNight, 2.8, rawDt);
+    const stormOvercast = THREE.MathUtils.clamp(
+      this.rainIntensity * 0.78 + Math.max(0, this.cloudCoverage - 0.5) * 0.44,
+      0,
+      1,
+    );
+    const flash = this.lightningFlash;
+
+    this.sunLight.color
+      .copy(DAY_SUN_COLOR)
+      .lerp(STORM_SUN_COLOR, stormOvercast * 0.72)
+      .lerp(NIGHT_MOON_COLOR, this.nightFactor)
+      .lerp(LIGHTNING_LIGHT_COLOR, flash * 0.85);
+    const baseSunIntensity =
+      THREE.MathUtils.lerp(2.25, 0.62, this.nightFactor) * (1 - stormOvercast * 0.52);
+    this.sunLight.intensity = baseSunIntensity + flash * 2.15;
+
+    this.hemiLight.color
+      .copy(DAY_HEMI_SKY)
+      .lerp(STORM_HEMI_SKY, stormOvercast * 0.68)
+      .lerp(NIGHT_HEMI_SKY, this.nightFactor)
+      .lerp(LIGHTNING_LIGHT_COLOR, flash * 0.55);
+    this.hemiLight.groundColor.copy(DAY_HEMI_GROUND).lerp(NIGHT_HEMI_GROUND, this.nightFactor);
+    const baseHemiIntensity =
+      THREE.MathUtils.lerp(0.88, 0.34, this.nightFactor) * (1 - stormOvercast * 0.25);
+    this.hemiLight.intensity = baseHemiIntensity + flash * 0.85;
+
+    this.scene.environmentIntensity =
+      THREE.MathUtils.lerp(1.0, 0.25, this.nightFactor) * (1 - stormOvercast * 0.38) + flash * 0.45;
+
+    this.baseFogColor
+      .copy(DAY_FOG_COLOR)
+      .lerp(STORM_DAY_FOG_COLOR, stormOvercast * 0.84)
+      .lerp(NIGHT_FOG_COLOR, this.nightFactor);
+    if (this.nightFactor > 0.1 && stormOvercast > 0.05) {
+      this.baseFogColor.lerp(STORM_NIGHT_FOG_COLOR, this.nightFactor * stormOvercast * 0.55);
+    }
+    this.cloudFogColor
+      .copy(DAY_CLOUD_FOG_COLOR)
+      .lerp(STORM_DAY_FOG_COLOR, stormOvercast * 0.58)
+      .lerp(NIGHT_CLOUD_FOG_COLOR, this.nightFactor);
+    (this.scene.background as THREE.Color).copy(this.baseFogColor);
+
+    // Subtle airborne storm turbulence buffet during heavy rain & thunderstorms
+    if (this.started && !this.state.onGround && !this.state.crashed && this.rainIntensity > 0.35) {
+      const turb = (this.rainIntensity - 0.35) / 0.65;
+      this.cameraShake = Math.max(this.cameraShake, turb * 0.055 * (0.4 + 0.6 * Math.abs(Math.sin(this.elapsed * 5.7))));
+    }
+
+    // Update Aircraft & Camera first so sky dome, volumetric clouds, rain, and GPU particles track live camera with zero lag
     this.syncAircraftTransform();
     this.aircraft.updateVisuals(
       rawDt,
       this.started ? this.state.engineRpm : 0.14,
-      inputs.pitch,
-      inputs.roll,
-      inputs.yaw,
+      effectiveInputs.pitch,
+      effectiveInputs.roll,
+      effectiveInputs.yaw,
       this.state.flapsDeployed,
       this.state.crashed,
       this.state.gearDeployed,
+      this.aircraftLightsOn,
+      Math.max(this.nightFactor, this.rainIntensity * 0.55),
+      this.elapsed,
     );
-    this.world.update(this.elapsed, this.state.position, this.activeRingIndex);
-
-    // Update Camera
     this.updateCamera(rawDt);
 
-    // Update Procedural Web Audio
+    // Smooth volumetric cloud-entry vapor immersion + weather rain visibility mist
+    const targetImmersion = this.world.sampleCloudImmersion(
+      this.camera.position,
+      this.elapsed,
+      this.cloudCoverage,
+    );
+    this.cloudImmersion = THREE.MathUtils.damp(this.cloudImmersion, targetImmersion, 3.8, rawDt);
+    const fog = this.scene.fog as THREE.FogExp2;
+    const weatherBaseFog = THREE.MathUtils.lerp(0.00052, 0.00148, this.rainIntensity * this.rainIntensity);
+    fog.density = THREE.MathUtils.lerp(weatherBaseFog, 0.0036, this.cloudImmersion * this.cloudImmersion);
+    fog.color.copy(this.baseFogColor).lerp(this.cloudFogColor, this.cloudImmersion * 0.85);
+
+    // Update World Shaders (Atmospheric Scattering, Volumetric Clouds, 3D Rain, Gerstner Lake, Wildlife, PAPI Lights)
+    const worldRes = this.world.update(
+      this.elapsed,
+      rawDt,
+      this.camera.position,
+      this.state.position,
+      this.state.velocity,
+      this.activeRingIndex,
+      fog.density,
+      fog.color,
+      this.nightFactor,
+      this.rainIntensity,
+      this.cloudCoverage,
+    );
+    this.latestPapi = worldRes.papi;
+    this.lightningFlash = worldRes.lightningFlash;
+    if (worldRes.justStruckLightning) {
+      this.audio.playThunder(0.55 + this.rainIntensity * 0.45);
+    }
+
+    const viewportHeightPx = this.renderer.domElement.height || window.innerHeight;
+    this.effects.update(rawDt, this.camera.position, viewportHeightPx, this.camera.fov, fog.density, fog.color);
+
+    // Update Procedural Web Audio (CFM56-7B 737, F-16, Prop, Tarmac Roll, Rain Patter & Cockpit Acoustics)
     this.audio.update(
       rawDt,
       this.started ? this.state.engineRpm : 0.08,
       this.state.airspeedKnots,
       this.started && this.state.isStalling,
       this.state.crashed,
+      this.state.onGround,
+      this.state.brakesActive,
+      this.cameraMode,
+      this.rainIntensity,
     );
 
-    // Render Frame
-    this.renderer.render(this.scene, this.camera);
+    // Update HDR Emissive Bloom + Velocity/Rotation Aviation Motion Blur & Render Frame
+    this.postProcessor.update({
+      dt: rawDt,
+      airspeedKnots: this.state.airspeedKnots,
+      maxHudSpeedKt: activeSpec.hudMaxSpeedKt,
+      pitchRate: this.state.angularVelocity.x,
+      rollRate: this.state.angularVelocity.z,
+      yawRate: this.state.angularVelocity.y,
+      afterburnerActive: activeSpec.hasWeapons && !this.state.crashed && this.state.engineRpm > 0.78,
+      nightFactor: this.nightFactor,
+      crashed: this.state.crashed,
+      started: this.started,
+    });
+    this.postProcessor.render();
 
     // Throttle HUD telemetry state pushes to React (~25 Hz)
     this.telemetryTimer += rawDt;
@@ -1210,15 +1648,19 @@ export class FlightEngine {
     window.removeEventListener('blur', this.handleWindowBlur);
     window.removeEventListener('gamepadconnected', this.handleGamepadConnected);
     window.removeEventListener('gamepaddisconnected', this.handleGamepadDisconnected);
+    window.removeEventListener('mousemove', this.handleWindowMouseMove);
     window.removeEventListener('mouseup', this.handleWindowMouseUp);
     this.renderer.domElement.removeEventListener('mousedown', this.handleCanvasMouseDown);
+    this.renderer.domElement.removeEventListener('contextmenu', this.handleContextMenu);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
 
+    this.atc.dispose();
     this.audio.dispose();
     this.weapons.dispose();
     this.effects.dispose();
     this.world.dispose();
     this.aircraft.dispose();
+    this.postProcessor.dispose();
     this.envRT?.dispose();
     this.renderer.dispose();
 

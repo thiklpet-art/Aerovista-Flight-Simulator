@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { createAircraftLightsRig } from './aircraftLights';
+import { createAircraftPbrTextures } from './pbrTextures';
 import type { AircraftType } from './types';
 
 export const AIRCRAFT_GEAR_HEIGHT = 1.32;
@@ -253,6 +255,9 @@ export interface AircraftModel {
     flapsDeployed: boolean,
     crashed?: boolean,
     gearDeployed?: boolean,
+    lightsOn?: boolean,
+    nightFactor?: number,
+    elapsed?: number,
   ) => void;
   dispose: () => void;
 }
@@ -335,28 +340,76 @@ function create737FuselageTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+/**
+ * Companion emissive mask for the Boeing 737 fuselage cylinder so all 24 passenger cabin windows
+ * on both flanks glow warm golden light at night (and trigger selective Emissive Bloom).
+ */
+function create737CabinEmissiveTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 512;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, 512, 512);
+
+  const drawLitFlank = (centerU: number, dir: number) => {
+    const cx = centerU * 512;
+    for (let i = 0; i < 24; i++) {
+      if (i === 11) continue;
+      const y = 34 + i * 18.8;
+      // Subtle realistic window shade variation (a couple shades drawn dim, most glowing warmly)
+      const shade = i === 4 || i === 16 ? '#5a4420' : i % 5 === 0 ? '#ffd784' : '#ffebad';
+      ctx.fillStyle = shade;
+      ctx.beginPath();
+      ctx.roundRect(cx + dir * 2 - 5, y, 11, 8.5, 4);
+      ctx.fill();
+    }
+  };
+
+  drawLitFlank(0.25, 1);
+  drawLitFlank(0.75, -1);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 function createPropAircraftModel(isSoftwareGl: boolean): AircraftModel {
   const root = new THREE.Group();
+  const pbr = createAircraftPbrTextures(isSoftwareGl ? 1 : 4);
+  const panelNormScale = new THREE.Vector2(0.42, 0.42);
 
   const fuselageWhite = new THREE.MeshStandardMaterial({
     color: 0xf4f7fb,
-    roughness: 0.34,
-    metalness: 0.18,
+    roughness: 0.92,
+    metalness: 0.22,
+    normalMap: pbr.normalMap,
+    normalScale: panelNormScale,
+    roughnessMap: pbr.roughnessMap,
   });
   const liveryCrimson = new THREE.MeshStandardMaterial({
     color: 0xc8282b,
-    roughness: 0.3,
-    metalness: 0.25,
+    roughness: 0.85,
+    metalness: 0.28,
+    normalMap: pbr.normalMap,
+    normalScale: panelNormScale,
+    roughnessMap: pbr.roughnessMap,
   });
   const liveryNavy = new THREE.MeshStandardMaterial({
     color: 0x162b49,
-    roughness: 0.32,
-    metalness: 0.32,
+    roughness: 0.88,
+    metalness: 0.34,
+    normalMap: pbr.normalMap,
+    normalScale: panelNormScale,
+    roughnessMap: pbr.roughnessMap,
   });
   const metalChrome = new THREE.MeshStandardMaterial({
     color: 0xcbd5e1,
-    roughness: 0.16,
-    metalness: 0.9,
+    roughness: 0.48,
+    metalness: 0.92,
+    roughnessMap: pbr.roughnessMap,
   });
   const darkMetal = new THREE.MeshStandardMaterial({
     color: 0x262d38,
@@ -457,13 +510,6 @@ function createPropAircraftModel(isSoftwareGl: boolean): AircraftModel {
     wingTip.rotation.z = side * 0.25;
     wingPanel.add(wingTip);
 
-    const navLight = new THREE.Mesh(
-      new THREE.SphereGeometry(0.09, 8, 8),
-      new THREE.MeshBasicMaterial({ color: side < 0 ? 0xff3b30 : 0x22c55e }),
-    );
-    navLight.position.set(side * (wingSpanHalf + 0.22), 0.12, -0.32);
-    wingPanel.add(navLight);
-
     const wingStrut = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 2.35, 6), metalChrome);
     wingStrut.position.set(side * 1.15, -0.35, -0.08);
     wingStrut.rotation.z = side * 1.22;
@@ -531,12 +577,22 @@ function createPropAircraftModel(isSoftwareGl: boolean): AircraftModel {
   rudder.position.set(0, 1.06, 4.74);
   root.add(rudder);
 
-  const tailBeacon = new THREE.Mesh(
-    new THREE.SphereGeometry(0.08, 8, 8),
-    new THREE.MeshBasicMaterial({ color: 0xf8fafc }),
-  );
-  tailBeacon.position.set(0, 1.9, 4.55);
-  root.add(tailBeacon);
+  // Full Working Aviation Lights Rig for SkyTourer Prop (Nav, Top Red Beacon, Wingtip Strobes, Landing Light + SpotLight)
+  const lightsRig = createAircraftLightsRig({
+    navLeft: [-5.96, 0.72, -0.77],
+    navRight: [5.96, 0.72, -0.77],
+    navTail: [0, 0.34, 4.86],
+    beaconTop: [0, 1.92, 4.55],
+    strobes: [
+      [-5.96, 0.74, -0.58],
+      [5.96, 0.74, -0.58],
+    ],
+    landingLights: [[-1.65, 0.44, -1.2], [1.65, 0.44, -1.2]],
+    spotOrigin: [0, 0.15, -3.15],
+    spotTarget: [0, -14, -135],
+    scale: 0.92,
+  });
+  root.add(lightsRig.group);
 
   // 4. Tricycle Landing Gear
   const wheelGeo = new THREE.CylinderGeometry(0.28, 0.28, 0.18, 12);
@@ -654,7 +710,12 @@ function createPropAircraftModel(isSoftwareGl: boolean): AircraftModel {
     yawInput: number,
     flapsDeployed: boolean,
     crashed = false,
+    gearDeployed = true,
+    lightsOn = true,
+    nightFactor = 0,
+    elapsed = 0,
   ) => {
+    lightsRig.update(elapsed, lightsOn, gearDeployed, nightFactor, crashed);
     if (crashed) {
       propDiscMat.opacity = 0;
       return;
@@ -677,6 +738,8 @@ function createPropAircraftModel(isSoftwareGl: boolean): AircraftModel {
   };
 
   const dispose = () => {
+    lightsRig.dispose();
+    pbr.dispose();
     shadowTex.dispose();
     contactShadow.geometry.dispose();
     contactShadowMat.dispose();
@@ -709,42 +772,65 @@ function createPropAircraftModel(isSoftwareGl: boolean): AircraftModel {
 
 function createBoeing737Model(isSoftwareGl: boolean): AircraftModel {
   const root = new THREE.Group();
+  const pbr = createAircraftPbrTextures(isSoftwareGl ? 1 : 4);
+  const panelNormScale = new THREE.Vector2(0.45, 0.45);
 
   const fuselageTex = create737FuselageTexture();
+  const cabinEmissiveTex = create737CabinEmissiveTexture();
   const cabinTubeMat = new THREE.MeshStandardMaterial({
     map: fuselageTex,
-    roughness: 0.26,
-    metalness: 0.18,
+    emissive: new THREE.Color(0xffd98a),
+    emissiveMap: cabinEmissiveTex,
+    emissiveIntensity: 0.0,
+    roughness: 0.82,
+    metalness: 0.22,
+    normalMap: pbr.normalMap,
+    normalScale: panelNormScale,
+    roughnessMap: pbr.roughnessMap,
   });
   const airlinerWhite = new THREE.MeshStandardMaterial({
     color: 0xf6f8fc,
-    roughness: 0.26,
-    metalness: 0.16,
+    roughness: 0.82,
+    metalness: 0.2,
+    normalMap: pbr.normalMap,
+    normalScale: panelNormScale,
+    roughnessMap: pbr.roughnessMap,
   });
   const wingGrey = new THREE.MeshStandardMaterial({
     color: 0xdbe3ee,
-    roughness: 0.34,
-    metalness: 0.3,
+    roughness: 0.94,
+    metalness: 0.34,
+    normalMap: pbr.normalMap,
+    normalScale: panelNormScale,
+    roughnessMap: pbr.roughnessMap,
   });
   const cobaltLivery = new THREE.MeshStandardMaterial({
     color: 0x0c4a8a,
-    roughness: 0.28,
-    metalness: 0.28,
+    roughness: 0.84,
+    metalness: 0.32,
+    normalMap: pbr.normalMap,
+    normalScale: panelNormScale,
+    roughnessMap: pbr.roughnessMap,
   });
   const goldAccent = new THREE.MeshStandardMaterial({
     color: 0xf59e0b,
-    roughness: 0.3,
-    metalness: 0.35,
+    roughness: 0.84,
+    metalness: 0.38,
+    roughnessMap: pbr.roughnessMap,
   });
   const metalChrome = new THREE.MeshStandardMaterial({
     color: 0xd8e0ea,
-    roughness: 0.15,
+    roughness: 0.45,
     metalness: 0.92,
+    roughnessMap: pbr.roughnessMap,
   });
   const titaniumDark = new THREE.MeshStandardMaterial({
     color: 0x2a323e,
-    roughness: 0.42,
-    metalness: 0.78,
+    roughness: 0.92,
+    metalness: 0.8,
+    normalMap: pbr.normalMap,
+    normalScale: panelNormScale,
+    roughnessMap: pbr.roughnessMap,
   });
   const rubberMat = new THREE.MeshStandardMaterial({
     color: 0x16191e,
@@ -753,6 +839,8 @@ function createBoeing737Model(isSoftwareGl: boolean): AircraftModel {
   });
   const cockpitGlassMat = new THREE.MeshPhysicalMaterial({
     color: 0x0d1f36,
+    emissive: new THREE.Color(0xfbbf24),
+    emissiveIntensity: 0.0,
     roughness: 0.06,
     metalness: 0.25,
     clearcoat: 1.0,
@@ -760,9 +848,10 @@ function createBoeing737Model(isSoftwareGl: boolean): AircraftModel {
     opacity: isSoftwareGl ? 0.85 : 0.78,
   });
   const exhaustGlowMat = new THREE.MeshBasicMaterial({
-    color: 0xff7b29,
+    color: new THREE.Color(0xff7b29).multiplyScalar(1.6),
     transparent: true,
     opacity: 0.12,
+    toneMapped: false,
   });
 
   // 1. Pressurized Narrow-Body Fuselage (21.5m nose-to-tail, nose at -Z)
@@ -911,14 +1000,6 @@ function createBoeing737Model(isSoftwareGl: boolean): AircraftModel {
     wingletTrim.position.set(side * 9.26, 0.72, 2.15);
     wingletTrim.rotation.z = -side * 0.2;
     wingGroup.add(wingletTrim);
-
-    // Wingtip Nav Light (Port Red, Starboard Green)
-    const navLight = new THREE.Mesh(
-      new THREE.SphereGeometry(0.12, 8, 8),
-      new THREE.MeshBasicMaterial({ color: side < 0 ? 0xff3b30 : 0x22c55e }),
-    );
-    navLight.position.set(side * 9.15, -0.05, 1.35);
-    wingGroup.add(navLight);
 
     // Underwing flap-track canoes (classic airliner detail!)
     for (const trackX of [2.5, 4.9, 6.9]) {
@@ -1102,13 +1183,28 @@ function createBoeing737Model(isSoftwareGl: boolean): AircraftModel {
     root.add(hGroup);
   }
 
-  // Tail Top Anti-Collision Beacon
-  const tailBeacon = new THREE.Mesh(
-    new THREE.SphereGeometry(0.13, 8, 8),
-    new THREE.MeshBasicMaterial({ color: 0xf8fafc }),
-  );
-  tailBeacon.position.set(0, 5.45, 10.2);
-  root.add(tailBeacon);
+  // Full Working Boeing 737 Aviation Lights Rig (Wingtip Nav + Double-Flash Strobes, Dorsal & Ventral Red Beacons,
+  // Aft Tail White Strobe/Position, Twin Wing-Root Landing Lights + Real Forward SpotLight)
+  const lightsRig = createAircraftLightsRig({
+    navLeft: [-10.35, 0.14, 1.02],
+    navRight: [10.35, 0.14, 1.02],
+    navTail: [0, 0.85, 11.45],
+    beaconTop: [0, 1.78, -1.65],
+    beaconBottom: [0, -1.06, -0.65],
+    strobes: [
+      [-10.42, 0.18, 1.55],
+      [10.42, 0.18, 1.55],
+      [0, 5.42, 10.22],
+    ],
+    landingLights: [
+      [-2.15, -0.52, -2.55],
+      [2.15, -0.52, -2.55],
+    ],
+    spotOrigin: [0, -0.62, -9.2],
+    spotTarget: [0, -18, -185],
+    scale: 1.45,
+  });
+  root.add(lightsRig.group);
 
   // 5. Retractable Airliner Tricycle Landing Gear (bottom of tires at y = -2.18 when deployed)
   const mainTireGeo = new THREE.CylinderGeometry(0.46, 0.46, 0.26, 14);
@@ -1249,7 +1345,15 @@ function createBoeing737Model(isSoftwareGl: boolean): AircraftModel {
     flapsDeployed: boolean,
     crashed = false,
     gearDeployed = true,
+    lightsOn = true,
+    nightFactor = 0,
+    elapsed = 0,
   ) => {
+    lightsRig.update(elapsed, lightsOn, gearDeployed, nightFactor, crashed);
+    const cabinLit = lightsOn && !crashed ? 0.18 + nightFactor * 2.15 : 0;
+    cabinTubeMat.emissiveIntensity = cabinLit;
+    cockpitGlassMat.emissiveIntensity = lightsOn && !crashed ? nightFactor * 0.55 : 0;
+
     if (crashed) {
       exhaustGlowMat.opacity = 0;
       return;
@@ -1291,7 +1395,10 @@ function createBoeing737Model(isSoftwareGl: boolean): AircraftModel {
   };
 
   const dispose = () => {
+    lightsRig.dispose();
+    pbr.dispose();
     fuselageTex.dispose();
+    cabinEmissiveTex.dispose();
     shadowTex.dispose();
     contactShadow.geometry.dispose();
     contactShadowMat.dispose();
@@ -1324,32 +1431,44 @@ function createBoeing737Model(isSoftwareGl: boolean): AircraftModel {
 
 function createF16FighterModel(isSoftwareGl: boolean): AircraftModel {
   const root = new THREE.Group();
+  const pbr = createAircraftPbrTextures(isSoftwareGl ? 1 : 4);
+  const panelNormScale = new THREE.Vector2(0.55, 0.55);
 
-  // Authentic USAF two-tone air-superiority fighter grey PBR materials
+  // Authentic USAF two-tone air-superiority fighter grey PBR materials with riveted panel detail
   const upperGrey = new THREE.MeshStandardMaterial({
     color: 0x627082,
-    roughness: 0.44,
-    metalness: 0.34,
+    roughness: 0.96,
+    metalness: 0.38,
+    normalMap: pbr.normalMap,
+    normalScale: panelNormScale,
+    roughnessMap: pbr.roughnessMap,
   });
   const lowerGrey = new THREE.MeshStandardMaterial({
     color: 0x9aa6b5,
-    roughness: 0.46,
-    metalness: 0.28,
+    roughness: 0.98,
+    metalness: 0.32,
+    normalMap: pbr.normalMap,
+    normalScale: panelNormScale,
+    roughnessMap: pbr.roughnessMap,
   });
   const radomeMat = new THREE.MeshStandardMaterial({
     color: 0x3b4452,
-    roughness: 0.56,
+    roughness: 0.62,
     metalness: 0.18,
   });
   const titaniumNozzle = new THREE.MeshStandardMaterial({
     color: 0x2c333f,
-    roughness: 0.28,
+    roughness: 0.78,
     metalness: 0.88,
+    normalMap: pbr.normalMap,
+    normalScale: new THREE.Vector2(0.7, 0.7),
+    roughnessMap: pbr.roughnessMap,
   });
   const metalChrome = new THREE.MeshStandardMaterial({
     color: 0xd5dde8,
-    roughness: 0.16,
+    roughness: 0.45,
     metalness: 0.92,
+    roughnessMap: pbr.roughnessMap,
   });
   const rubberMat = new THREE.MeshStandardMaterial({
     color: 0x15181d,
@@ -1394,27 +1513,30 @@ function createF16FighterModel(isSoftwareGl: boolean): AircraftModel {
     depthWrite: false,
   });
   const afterburnerOuterMat = new THREE.MeshBasicMaterial({
-    color: 0xff6b1a,
+    color: new THREE.Color(0xff6b1a).multiplyScalar(2.4),
     transparent: true,
     opacity: 0.0,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
     side: THREE.DoubleSide,
+    toneMapped: false,
   });
   const afterburnerCoreMat = new THREE.MeshBasicMaterial({
-    color: 0x93c5fd,
+    color: new THREE.Color(0x93c5fd).multiplyScalar(2.8),
     transparent: true,
     opacity: 0.0,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
     side: THREE.DoubleSide,
+    toneMapped: false,
   });
   const muzzleFlashMat = new THREE.MeshBasicMaterial({
-    color: 0xfef08a,
+    color: new THREE.Color(0xfef08a).multiplyScalar(2.8),
     transparent: true,
     opacity: 0.95,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
+    toneMapped: false,
   });
 
   // 1. Sleek Blended F-16 Fuselage (14.8m nose-to-nozzle, nose at -Z)
@@ -1563,14 +1685,6 @@ function createF16FighterModel(isSoftwareGl: boolean): AircraftModel {
     rail.position.set(side * 4.86, 0.02, 1.52);
     root.add(rail);
 
-    // Wingtip Nav Light
-    const navLight = new THREE.Mesh(
-      new THREE.SphereGeometry(0.085, 8, 8),
-      new THREE.MeshBasicMaterial({ color: side < 0 ? 0xff3b30 : 0x22c55e }),
-    );
-    navLight.position.set(side * 4.92, 0.12, 0.92);
-    root.add(navLight);
-
     // Twin underwing ordnance pylons per wing (inner & outer)
     for (const [px, pz] of [
       [2.15, 0.35],
@@ -1692,12 +1806,22 @@ function createF16FighterModel(isSoftwareGl: boolean): AircraftModel {
   rudder.position.set(0, 1.92, 5.26);
   root.add(rudder);
 
-  const tailBeacon = new THREE.Mesh(
-    new THREE.SphereGeometry(0.09, 8, 8),
-    new THREE.MeshBasicMaterial({ color: 0xf8fafc }),
-  );
-  tailBeacon.position.set(0, 3.45, 5.28);
-  root.add(tailBeacon);
+  // Full Working Viper F-16 Aviation Lights Rig (Wingtip Nav + Strobe, Tail Anti-Collision Beacon, Chin Landing/Taxi SpotLight)
+  const lightsRig = createAircraftLightsRig({
+    navLeft: [-4.94, 0.12, 0.92],
+    navRight: [4.94, 0.12, 0.92],
+    navTail: [0, 0.56, 5.38],
+    beaconTop: [0, 3.45, 5.28],
+    strobes: [
+      [-4.94, 0.14, 1.48],
+      [4.94, 0.14, 1.48],
+    ],
+    landingLights: [[-0.58, -0.52, -3.72], [0.58, -0.52, -3.72]],
+    spotOrigin: [0, -0.58, -3.85],
+    spotTarget: [0, -16, -165],
+    scale: 1.05,
+  });
+  root.add(lightsRig.group);
 
   // 5. Variable-Geometry Jet Exhaust Nozzle + Dynamic Afterburner Flame Plume
   const nozzleGeo = new THREE.CylinderGeometry(0.52, 0.68, 1.25, 16);
@@ -1863,7 +1987,11 @@ function createF16FighterModel(isSoftwareGl: boolean): AircraftModel {
     flapsDeployed: boolean,
     crashed = false,
     gearDeployed = true,
+    lightsOn = true,
+    nightFactor = 0,
+    elapsed = 0,
   ) => {
+    lightsRig.update(elapsed, lightsOn, gearDeployed, nightFactor, crashed);
     if (crashed) {
       afterburnerOuterMat.opacity = 0;
       afterburnerCoreMat.opacity = 0;
@@ -1921,6 +2049,8 @@ function createF16FighterModel(isSoftwareGl: boolean): AircraftModel {
   };
 
   const dispose = () => {
+    lightsRig.dispose();
+    pbr.dispose();
     shadowTex.dispose();
     contactShadow.geometry.dispose();
     contactShadowMat.dispose();

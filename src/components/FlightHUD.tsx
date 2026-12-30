@@ -3,26 +3,59 @@ import {
   Camera,
   ChevronDown,
   ChevronUp,
+  CloudLightning,
+  CloudRain,
+  CloudSun,
   Crosshair,
   Flame,
   Gamepad2,
+  Gauge,
+  Lightbulb,
+  Moon,
   Plane,
+  Radio,
   RefreshCw,
   RotateCcw,
+  Sun,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { AIRCRAFT_SPECS } from '../sim/aircraft';
-import type { AircraftType, RunwayEndId, RunwaySpawnAction, TelemetrySnapshot } from '../sim/types';
+import { RUNWAY_END_PRESETS } from '../sim/terrain';
+import type {
+  AircraftType,
+  AtcCommandId,
+  AutopilotSettings,
+  RunwayEndId,
+  RunwaySpawnAction,
+  TelemetrySnapshot,
+} from '../sim/types';
 import { ArtificialHorizon } from './ArtificialHorizon';
+import { AtcPanel } from './AtcPanel';
+import { AutopilotPanel } from './AutopilotPanel';
 import { RadarMiniMap } from './RadarMiniMap';
+import { WeatherPanel } from './WeatherPanel';
 
 interface FlightHUDProps {
   telemetry: TelemetrySnapshot;
   muted: boolean;
   showKeybinds: boolean;
+  showAutopilotPanel: boolean;
+  showAtcPanel: boolean;
+  showWeatherPanel: boolean;
   onSelectAircraft: (type: AircraftType) => void;
   onToggleCamera: () => void;
+  onToggleTimeOfDay: () => void;
+  onToggleAircraftLights: () => void;
+  onToggleAutopilotPanel: () => void;
+  onToggleAtcPanel: () => void;
+  onToggleWeatherPanel: () => void;
+  onChangeRainIntensity: (value: number) => void;
+  onChangeCloudCoverage: (value: number) => void;
+  onToggleAutopilotMaster: () => void;
+  onUpdateAutopilot: (patch: Partial<AutopilotSettings>) => void;
+  onSyncAutopilot: () => void;
+  onSendAtcCommand: (cmd: AtcCommandId, runwayId: RunwayEndId) => void;
   onToggleFlaps: () => void;
   onToggleGear: () => void;
   onFireRocket: () => void;
@@ -63,8 +96,22 @@ export function FlightHUD({
   telemetry,
   muted,
   showKeybinds,
+  showAutopilotPanel,
+  showAtcPanel,
+  showWeatherPanel,
   onSelectAircraft,
   onToggleCamera,
+  onToggleTimeOfDay,
+  onToggleAircraftLights,
+  onToggleAutopilotPanel,
+  onToggleAtcPanel,
+  onToggleWeatherPanel,
+  onChangeRainIntensity,
+  onChangeCloudCoverage,
+  onToggleAutopilotMaster,
+  onUpdateAutopilot,
+  onSyncAutopilot,
+  onSendAtcCommand,
   onToggleFlaps,
   onToggleGear,
   onFireRocket,
@@ -171,157 +218,314 @@ export function FlightHUD({
             onTeleportRunway={onTeleportRunway}
             onFocusCanvas={onFocusCanvas}
           />
+
+          {showAtcPanel && (
+            <AtcPanel
+              atc={telemetry.atc}
+              defaultRunway={telemetry.autopilot.ilsRunway}
+              onSendCommand={onSendAtcCommand}
+              onClose={onToggleAtcPanel}
+            />
+          )}
         </div>
 
-        {/* Top-Center Scrolling Aviation Heading Tape */}
-        <div className="hud-panel hidden md:flex flex-col items-center rounded-lg px-4 py-1.5 w-[310px] overflow-hidden">
-          <div className="relative w-full h-7 overflow-hidden">
-            {/* Center lubber line */}
-            <div className="absolute left-1/2 top-0 bottom-0 w-[1.5px] -translate-x-1/2 bg-amber-400 z-10" />
+        {/* Top-Center Scrolling Aviation Heading Tape + Live PAPI Approach Strip */}
+        <div className="hidden md:flex flex-col items-center gap-1.5">
+          <div className="hud-panel flex flex-col items-center rounded-lg px-4 py-1.5 w-[310px] overflow-hidden">
+            <div className="relative w-full h-7 overflow-hidden">
+              {/* Center lubber line */}
+              <div className="absolute left-1/2 top-0 bottom-0 w-[1.5px] -translate-x-1/2 bg-amber-400 z-10" />
 
-            {/* Next Sky Ring Bearing Bug */}
-            {telemetry.ringsCleared < telemetry.totalRings && (
-              <div
-                className="absolute top-0.5 z-10 -translate-x-1/2 text-[10px] leading-none text-amber-400"
-                style={{ left: `${50 + (clampedBugDeg / 45) * 46}%` }}
-                title="Bearing to next sky ring"
-              >
-                ◆
-              </div>
-            )}
-
-            {/* Degree Ticks */}
-            {compassTicks.map((tickDeg) => {
-              const delta = tickDeg - heading;
-              const leftPct = 50 + (delta / 45) * 46;
-              const norm = ((tickDeg % 360) + 360) % 360;
-              const card = cardinalLabel(norm);
-              const isMajor = norm % 30 === 0;
-
-              return (
+              {/* Next Sky Ring Bearing Bug */}
+              {telemetry.ringsCleared < telemetry.totalRings && (
                 <div
-                  key={tickDeg}
-                  className="absolute bottom-0 -translate-x-1/2 flex flex-col items-center"
-                  style={{ left: `${leftPct}%` }}
+                  className="absolute top-0.5 z-10 -translate-x-1/2 text-[10px] leading-none text-amber-400"
+                  style={{ left: `${50 + (clampedBugDeg / 45) * 46}%` }}
+                  title="Bearing to next sky ring"
                 >
-                  {(card || isMajor) && (
-                    <span
-                      className={`font-telemetry text-[10px] leading-none mb-0.5 ${
-                        card ? 'text-sky-300 font-semibold' : 'text-slate-300'
-                      }`}
-                    >
-                      {card ?? String(norm / 10).padStart(2, '0')}
-                    </span>
-                  )}
-                  <div className={`w-[1px] ${isMajor ? 'h-2.5 bg-slate-200' : 'h-1.5 bg-slate-400/70'}`} />
+                  ◆
                 </div>
-              );
-            })}
+              )}
+
+              {/* Degree Ticks */}
+              {compassTicks.map((tickDeg) => {
+                const delta = tickDeg - heading;
+                const leftPct = 50 + (delta / 45) * 46;
+                const norm = ((tickDeg % 360) + 360) % 360;
+                const card = cardinalLabel(norm);
+                const isMajor = norm % 30 === 0;
+
+                return (
+                  <div
+                    key={tickDeg}
+                    className="absolute bottom-0 -translate-x-1/2 flex flex-col items-center"
+                    style={{ left: `${leftPct}%` }}
+                  >
+                    {(card || isMajor) && (
+                      <span
+                        className={`font-telemetry text-[10px] leading-none mb-0.5 ${
+                          card ? 'text-sky-300 font-semibold' : 'text-slate-300'
+                        }`}
+                      >
+                        {card ?? String(norm / 10).padStart(2, '0')}
+                      </span>
+                    )}
+                    <div className={`w-[1px] ${isMajor ? 'h-2.5 bg-slate-200' : 'h-1.5 bg-slate-400/70'}`} />
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-2 text-xs font-telemetry text-slate-200 border-t border-white/10 pt-1 mt-0.5 w-full justify-center">
+              <span className="text-slate-400">HDG</span>
+              <span className="text-amber-400 font-semibold text-sm">{formatHeading(heading)}°</span>
+              <span className="text-slate-500" aria-hidden="true">·</span>
+              <span className="text-slate-300">{telemetry.onGround ? 'GND' : 'AIR'}</span>
+              {telemetry.autopilot.engaged && (
+                <>
+                  <span className="text-slate-500" aria-hidden="true">·</span>
+                  <span className="text-emerald-300 font-bold">
+                    {telemetry.autopilot.ilsMode ? `ILS ${telemetry.autopilot.ilsPhase}` : 'AP'}
+                  </span>
+                </>
+              )}
+            </div>
           </div>
 
-          <div className="flex items-center gap-2 text-xs font-telemetry text-slate-200 border-t border-white/10 pt-1 mt-0.5 w-full justify-center">
-            <span className="text-slate-400">HDG</span>
-            <span className="text-amber-400 font-semibold text-sm">{formatHeading(heading)}°</span>
-            <span className="text-slate-500" aria-hidden="true">·</span>
-            <span className="text-slate-300">{telemetry.onGround ? 'GND' : 'AIR'}</span>
-          </div>
+          {/* Live Optical PAPI Approach Glideslope Strip when approaching any runway */}
+          {telemetry.papi.runwayId && !telemetry.onGround && !telemetry.crashed && (
+            <div className="hud-panel flex items-center gap-2.5 rounded-lg px-3 py-1 text-[11px] font-telemetry">
+              <span className="text-slate-400">
+                PAPI {RUNWAY_END_PRESETS[telemetry.papi.runwayId].shortLabel}
+              </span>
+              <div className="flex items-center gap-1">
+                {[0, 1, 2, 3].map((idx) => {
+                  const isWhite = idx < telemetry.papi.whiteCount;
+                  return (
+                    <span
+                      key={idx}
+                      className={`inline-block w-2.5 h-2.5 rounded-full border ${
+                        isWhite ? 'bg-slate-50 border-white' : 'bg-red-500 border-red-300'
+                      }`}
+                    />
+                  );
+                })}
+              </div>
+              <span
+                className={
+                  telemetry.papi.whiteCount === 2
+                    ? 'text-emerald-300 font-semibold'
+                    : telemetry.papi.whiteCount > 2
+                      ? 'text-sky-200 font-semibold'
+                      : 'text-red-300 font-semibold'
+                }
+              >
+                {telemetry.papi.label} ({telemetry.papi.glideAngleDeg.toFixed(1)}°)
+              </span>
+            </div>
+          )}
         </div>
 
-        {/* Top-Right Compact Controls Strip */}
-        <div className="hud-panel pointer-events-auto flex items-center gap-1 rounded-lg p-1">
-          {/* Compact Aircraft Switcher: Prop vs 737 Jet vs F-16 Fighter */}
-          <div className="flex items-center rounded-md bg-slate-900/75 p-0.5 border border-white/10">
+        {/* Top-Right Compact Controls Strip + Autopilot MCP Drawer */}
+        <div className="flex flex-col items-end gap-2">
+          <div className="hud-panel pointer-events-auto flex flex-wrap items-center justify-end gap-1 rounded-lg p-1">
+            {/* Compact Aircraft Switcher: Prop vs 737 Jet vs F-16 Fighter */}
+            <div className="flex items-center rounded-md bg-slate-900/75 p-0.5 border border-white/10">
+              <button
+                type="button"
+                onClick={() => onSelectAircraft('prop')}
+                className={`rounded px-2 py-1 text-[11px] font-telemetry font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                  telemetry.aircraftType === 'prop'
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+                title="Switch to SkyTourer Prop"
+              >
+                Prop
+              </button>
+              <button
+                type="button"
+                onClick={() => onSelectAircraft('jet737')}
+                className={`rounded px-2 py-1 text-[11px] font-telemetry font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                  telemetry.aircraftType === 'jet737'
+                    ? 'bg-sky-400 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+                title="Switch to AeroJet 737 Twin-Turbofan Airliner"
+              >
+                737
+              </button>
+              <button
+                type="button"
+                onClick={() => onSelectAircraft('f16')}
+                className={`rounded px-2 py-1 text-[11px] font-telemetry font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                  telemetry.aircraftType === 'f16'
+                    ? 'bg-emerald-400 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+                title="Switch to Viper F-16 Fighter Jet (Rockets, 20mm Cannon & Retractable Gear)"
+              >
+                F-16
+              </button>
+            </div>
+
             <button
               type="button"
-              onClick={() => onSelectAircraft('prop')}
-              className={`rounded px-2 py-1 text-[11px] font-telemetry font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-                telemetry.aircraftType === 'prop'
-                  ? 'bg-amber-500 text-slate-950'
-                  : 'text-slate-300 hover:text-white'
+              onClick={onToggleAutopilotPanel}
+              className={`flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-telemetry font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
+                telemetry.autopilot.engaged
+                  ? 'bg-emerald-500/25 text-emerald-200 border-emerald-400/60 hover:bg-emerald-500/35'
+                  : showAutopilotPanel
+                    ? 'bg-sky-500/20 text-sky-200 border-sky-400/50'
+                    : 'border-transparent text-slate-200 hover:bg-white/10'
               }`}
-              title="Switch to SkyTourer Prop"
+              title="Open Autopilot & ILS Panel (Key A toggles AP)"
             >
-              Prop
+              <Gauge className="w-3.5 h-3.5" />
+              <span>AP</span>
             </button>
+
             <button
               type="button"
-              onClick={() => onSelectAircraft('jet737')}
-              className={`rounded px-2 py-1 text-[11px] font-telemetry font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-                telemetry.aircraftType === 'jet737'
-                  ? 'bg-sky-400 text-slate-950'
-                  : 'text-slate-300 hover:text-white'
+              onClick={onToggleAtcPanel}
+              className={`flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-telemetry font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
+                showAtcPanel
+                  ? 'bg-sky-500/25 text-sky-200 border-sky-400/60'
+                  : 'border-transparent text-slate-200 hover:bg-white/10'
               }`}
-              title="Switch to AeroJet 737 Twin-Turbofan Airliner"
+              title="Open ATC Radio Comms (U)"
             >
-              737
+              <Radio className="w-3.5 h-3.5 text-sky-300" />
+              <span>ATC</span>
             </button>
+
             <button
               type="button"
-              onClick={() => onSelectAircraft('f16')}
-              className={`rounded px-2 py-1 text-[11px] font-telemetry font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-                telemetry.aircraftType === 'f16'
-                  ? 'bg-emerald-400 text-slate-950'
-                  : 'text-slate-300 hover:text-white'
+              onClick={onToggleWeatherPanel}
+              className={`flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-telemetry font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
+                showWeatherPanel || telemetry.rainIntensity > 0.04
+                  ? 'bg-sky-500/25 text-sky-200 border-sky-400/60 hover:bg-sky-500/35'
+                  : 'border-transparent text-slate-200 hover:bg-white/10'
               }`}
-              title="Switch to Viper F-16 Fighter Jet (Rockets, 20mm Cannon & Retractable Gear)"
+              title="Wetter & Wolken Schieberegler öffnen (M)"
             >
-              F-16
+              {telemetry.rainIntensity >= 0.72 ? (
+                <CloudLightning className="w-3.5 h-3.5 text-amber-300" />
+              ) : telemetry.rainIntensity >= 0.04 ? (
+                <CloudRain className="w-3.5 h-3.5 text-sky-300" />
+              ) : (
+                <CloudSun className="w-3.5 h-3.5 text-sky-300" />
+              )}
+              <span className="hidden lg:inline">Wetter</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleTimeOfDay}
+              className={`flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
+                telemetry.timeOfDay === 'night'
+                  ? 'bg-indigo-500/25 text-indigo-200 border-indigo-400/55 hover:bg-indigo-500/35'
+                  : 'border-transparent text-slate-200 hover:bg-white/10'
+              }`}
+              title="Switch Day / Night Mode (N)"
+            >
+              {telemetry.timeOfDay === 'night' ? (
+                <Moon className="w-3.5 h-3.5 text-indigo-300" />
+              ) : (
+                <Sun className="w-3.5 h-3.5 text-amber-300" />
+              )}
+              <span className="hidden lg:inline">{telemetry.timeOfDay === 'night' ? 'Night' : 'Day'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleAircraftLights}
+              className={`flex items-center justify-center rounded-md p-1.5 transition-colors shrink-0 cursor-pointer border ${
+                telemetry.aircraftLightsOn
+                  ? 'bg-amber-500/20 text-amber-300 border-amber-400/50 hover:bg-amber-500/30'
+                  : 'border-transparent text-slate-400 hover:bg-white/10 hover:text-slate-200'
+              }`}
+              title={telemetry.aircraftLightsOn ? 'Aircraft Lights ON (L)' : 'Aircraft Lights OFF (L)'}
+              aria-label="Toggle Aircraft Exterior Lights"
+            >
+              <Lightbulb className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleCamera}
+              className="flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium text-slate-100 hover:bg-white/10 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="Switch Camera (C) · Hold Right-Click to Look Around"
+            >
+              <Camera className="w-3.5 h-3.5 text-sky-400" />
+              <span className="hidden xl:inline">{telemetry.cameraMode === 'chase' ? 'Chase' : 'Cockpit'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onLaunchCruise}
+              className="hidden sm:flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="Start Mid-Air Cruise"
+            >
+              <Plane className="w-3.5 h-3.5 text-amber-400" />
+              <span className="hidden xl:inline">Mid-Air</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onResetRunway}
+              className="flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="Reset to Runway 36 (R)"
+            >
+              <RotateCcw className="w-3.5 h-3.5 text-slate-300" />
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenHotasSettings}
+              className={`flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                telemetry.hotasConnected
+                  ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/50 hover:bg-emerald-500/30'
+                  : 'text-slate-200 hover:bg-white/10'
+              }`}
+              title="Logitech X56 H.O.T.A.S. & Joystick Settings"
+            >
+              <Gamepad2 className={`w-3.5 h-3.5 ${telemetry.hotasConnected ? 'text-emerald-300' : 'text-slate-300'}`} />
+              <span className="hidden 2xl:inline">{telemetry.hotasLabel ?? 'HOTAS'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleMute}
+              className="flex items-center justify-center rounded-md p-1.5 text-slate-200 hover:bg-white/10 transition-colors shrink-0 cursor-pointer"
+              title={muted ? 'Unmute Audio' : 'Mute Audio'}
+              aria-label={muted ? 'Unmute Audio' : 'Mute Audio'}
+            >
+              {muted ? <VolumeX className="w-4 h-4 text-rose-400" /> : <Volume2 className="w-4 h-4 text-emerald-400" />}
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={onToggleCamera}
-            className="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-100 hover:bg-white/10 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Switch Camera (C)"
-          >
-            <Camera className="w-3.5 h-3.5 text-sky-400" />
-            <span>{telemetry.cameraMode === 'chase' ? 'Chase' : 'Cockpit'}</span>
-          </button>
+          {showWeatherPanel && (
+            <WeatherPanel
+              rainIntensity={telemetry.rainIntensity}
+              cloudCoverage={telemetry.cloudCoverage}
+              onChangeRain={onChangeRainIntensity}
+              onChangeClouds={onChangeCloudCoverage}
+              onClose={onToggleWeatherPanel}
+            />
+          )}
 
-          <button
-            type="button"
-            onClick={onLaunchCruise}
-            className="hidden sm:flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Start Mid-Air Cruise"
-          >
-            <Plane className="w-3.5 h-3.5 text-amber-400" />
-            <span>Mid-Air</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onResetRunway}
-            className="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Reset to Runway 36 (R)"
-          >
-            <RotateCcw className="w-3.5 h-3.5 text-slate-300" />
-            <span>Reset</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenHotasSettings}
-            className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              telemetry.hotasConnected
-                ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/50 hover:bg-emerald-500/30'
-                : 'text-slate-200 hover:bg-white/10'
-            }`}
-            title="Logitech X56 H.O.T.A.S. & Joystick Settings"
-          >
-            <Gamepad2 className={`w-3.5 h-3.5 ${telemetry.hotasConnected ? 'text-emerald-300' : 'text-slate-300'}`} />
-            <span>{telemetry.hotasLabel ?? 'HOTAS'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onToggleMute}
-            className="flex items-center justify-center rounded-md p-1.5 text-slate-200 hover:bg-white/10 transition-colors shrink-0 cursor-pointer"
-            title={muted ? 'Unmute Audio' : 'Mute Audio'}
-            aria-label={muted ? 'Unmute Audio' : 'Mute Audio'}
-          >
-            {muted ? <VolumeX className="w-4 h-4 text-rose-400" /> : <Volume2 className="w-4 h-4 text-emerald-400" />}
-          </button>
+          {showAutopilotPanel && (
+            <AutopilotPanel
+              autopilot={telemetry.autopilot}
+              papi={telemetry.papi}
+              crashed={telemetry.crashed}
+              onToggleMaster={onToggleAutopilotMaster}
+              onUpdate={onUpdateAutopilot}
+              onSync={onSyncAutopilot}
+              onClose={onToggleAutopilotPanel}
+            />
+          )}
         </div>
       </div>
 
@@ -692,14 +896,13 @@ export function FlightHUD({
 
           {/* Compact Collapsible Keybind Guide */}
           {showKeybinds && (
-            <div className="mt-2.5 pt-2 border-t border-white/10 flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-[11px] text-slate-300">
+            <div className="mt-2.5 pt-2 border-t border-white/10 flex flex-wrap items-center justify-center gap-x-3.5 gap-y-1 text-[11px] text-slate-300">
               <span>
                 <kbd className="font-telemetry text-slate-100 font-semibold">W/S</kbd> or{' '}
-                <kbd className="font-telemetry text-slate-100 font-semibold">↑/↓</kbd> Pitch Down/Up
+                <kbd className="font-telemetry text-slate-100 font-semibold">↑/↓</kbd> Pitch
               </span>
               <span className="text-slate-600" aria-hidden="true">·</span>
               <span>
-                <kbd className="font-telemetry text-slate-100 font-semibold">A/D</kbd> or{' '}
                 <kbd className="font-telemetry text-slate-100 font-semibold">←/→</kbd> Roll
               </span>
               <span className="text-slate-600" aria-hidden="true">·</span>
@@ -708,44 +911,47 @@ export function FlightHUD({
               </span>
               <span className="text-slate-600" aria-hidden="true">·</span>
               <span>
-                <kbd className="font-telemetry text-slate-100 font-semibold">Shift/Ctrl</kbd> or{' '}
-                <kbd className="font-telemetry text-slate-100 font-semibold">Z/X</kbd> Throttle
+                <kbd className="font-telemetry text-slate-100 font-semibold">Shift/Ctrl</kbd> Throttle
               </span>
               <span className="text-slate-600" aria-hidden="true">·</span>
               <span>
-                <kbd className="font-telemetry text-slate-100 font-semibold">F</kbd> Flaps
+                <kbd className="font-telemetry text-emerald-300 font-semibold">A</kbd> Autopilot/ILS
               </span>
               <span className="text-slate-600" aria-hidden="true">·</span>
               <span>
-                <kbd className="font-telemetry text-slate-100 font-semibold">G</kbd> Gear (737/F-16)
+                <kbd className="font-telemetry text-sky-300 font-semibold">U</kbd> ATC
+              </span>
+              <span className="text-slate-600" aria-hidden="true">·</span>
+              <span>
+                <kbd className="font-telemetry text-sky-300 font-semibold">M</kbd> Wetter
+              </span>
+              <span className="text-slate-600" aria-hidden="true">·</span>
+              <span>
+                <kbd className="font-telemetry text-indigo-300 font-semibold">N</kbd> Night
+              </span>
+              <span className="text-slate-600" aria-hidden="true">·</span>
+              <span>
+                <kbd className="font-telemetry text-amber-300 font-semibold">L</kbd> Lights
+              </span>
+              <span className="text-slate-600" aria-hidden="true">·</span>
+              <span>
+                <kbd className="font-telemetry text-slate-100 font-semibold">RMB</kbd> Look
+              </span>
+              <span className="text-slate-600" aria-hidden="true">·</span>
+              <span>
+                <kbd className="font-telemetry text-slate-100 font-semibold">F/G/B</kbd> Flaps/Gear/Brk
               </span>
               {spec.hasWeapons && (
                 <>
                   <span className="text-slate-600" aria-hidden="true">·</span>
                   <span>
-                    <kbd className="font-telemetry text-amber-300 font-semibold">Space</kbd> Rocket
-                  </span>
-                  <span className="text-slate-600" aria-hidden="true">·</span>
-                  <span>
-                    <kbd className="font-telemetry text-emerald-300 font-semibold">V/Click</kbd> 20mm
-                  </span>
-                  <span className="text-slate-600" aria-hidden="true">·</span>
-                  <span>
-                    <kbd className="font-telemetry text-sky-300 font-semibold">T</kbd> Rearm
+                    <kbd className="font-telemetry text-amber-300 font-semibold">Space/V/T</kbd> Weapons
                   </span>
                 </>
               )}
               <span className="text-slate-600" aria-hidden="true">·</span>
               <span>
-                <kbd className="font-telemetry text-slate-100 font-semibold">B</kbd> Brakes
-              </span>
-              <span className="text-slate-600" aria-hidden="true">·</span>
-              <span>
-                <kbd className="font-telemetry text-slate-100 font-semibold">C</kbd> Camera
-              </span>
-              <span className="text-slate-600" aria-hidden="true">·</span>
-              <span>
-                <kbd className="font-telemetry text-slate-100 font-semibold">R</kbd> Reset
+                <kbd className="font-telemetry text-slate-100 font-semibold">C/R</kbd> Cam/Reset
               </span>
             </div>
           )}

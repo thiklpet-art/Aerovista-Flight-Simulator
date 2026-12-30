@@ -1,4 +1,7 @@
 import * as THREE from 'three';
+import { createAtmosphericSky } from './atmosphere';
+import { createGerstnerWater } from './gerstnerWater';
+import { createWorldPbrTextures, type WorldPbrTextures } from './pbrTextures';
 import {
   AIRPORT_OBSTACLES,
   groundHeightAt,
@@ -19,7 +22,11 @@ import {
   SECOND_RUNWAY_Z,
   WORLD_SIZE,
 } from './terrain';
+import { createPapiLightSystem, type PapiStatus } from './papiLights';
 import type { SkyRingConfig } from './types';
+import { createVolumetricCloudSystem } from './volumetricClouds';
+import { createWeatherEffects } from './weatherEffects';
+import { createAlpineWildlife, isInAlpineClearing } from './wildlife';
 
 export interface RingVisual {
   config: SkyRingConfig;
@@ -66,6 +73,12 @@ export interface WorldBlastResult {
   hitBuilding: boolean;
 }
 
+export interface WorldUpdateResult {
+  papi: PapiStatus;
+  lightningFlash: number;
+  justStruckLightning: boolean;
+}
+
 export interface WorldHandles {
   group: THREE.Group;
   skyDome: THREE.Mesh;
@@ -73,12 +86,26 @@ export interface WorldHandles {
   cloudsGroup: THREE.Group;
   windsockCone: THREE.Mesh;
   sunDirection: THREE.Vector3;
+  moonDirection: THREE.Vector3;
   checkProjectileHitBuilding: (pos: THREE.Vector3, pad?: number) => DestructibleBuilding | null;
   applyBlastDamage: (pos: THREE.Vector3, radius: number, damage: number, isRocket: boolean) => WorldBlastResult;
   getSmokingRuins: () => ReadonlyArray<THREE.Vector3>;
   getDestructionStats: () => { destroyedBuildings: number; totalBuildings: number; destroyedTrees: number };
   resetDestruction: () => void;
-  update: (elapsed: number, aircraftPos: THREE.Vector3, activeRingIndex: number) => void;
+  sampleCloudImmersion: (pos: THREE.Vector3, elapsed: number, cloudCoverage: number) => number;
+  update: (
+    elapsed: number,
+    dt: number,
+    cameraPos: THREE.Vector3,
+    aircraftPos: THREE.Vector3,
+    aircraftVel: THREE.Vector3,
+    activeRingIndex: number,
+    fogDensity: number,
+    fogColor: THREE.Color,
+    nightFactor: number,
+    rainIntensity: number,
+    cloudCoverage: number,
+  ) => WorldUpdateResult;
   dispose: () => void;
 }
 
@@ -92,133 +119,7 @@ function createSeededRandom(seed: number) {
   };
 }
 
-function createSkyDome(sunDir: THREE.Vector3): THREE.Mesh {
-  const skyGeo = new THREE.SphereGeometry(3100, 36, 24);
-  const skyMat = new THREE.ShaderMaterial({
-    side: THREE.BackSide,
-    depthWrite: false,
-    fog: false,
-    uniforms: {
-      uZenithColor: { value: new THREE.Color(0x1b5292) },
-      uMidSkyColor: { value: new THREE.Color(0x5fa4de) },
-      uHorizonColor: { value: new THREE.Color(HORIZON_FOG_COLOR) },
-      uWarmHorizon: { value: new THREE.Color(0xfae2c3) },
-      uGroundColor: { value: new THREE.Color(0x88a7c0) },
-      uSunDir: { value: sunDir.clone().normalize() },
-      uSunColor: { value: new THREE.Color(0xfff5d8) },
-    },
-    vertexShader: `
-      varying vec3 vWorldDir;
-      void main() {
-        vec4 worldPos = modelMatrix * vec4(position, 1.0);
-        vWorldDir = normalize(position);
-        gl_Position = projectionMatrix * viewMatrix * worldPos;
-      }
-    `,
-    fragmentShader: `
-      uniform vec3 uZenithColor;
-      uniform vec3 uMidSkyColor;
-      uniform vec3 uHorizonColor;
-      uniform vec3 uWarmHorizon;
-      uniform vec3 uGroundColor;
-      uniform vec3 uSunDir;
-      uniform vec3 uSunColor;
-      varying vec3 vWorldDir;
-
-      void main() {
-        vec3 dir = normalize(vWorldDir);
-        vec3 sunDir = normalize(uSunDir);
-        float h = dir.y;
-        float sunAzimuth = max(dot(normalize(vec3(dir.x, 0.0, dir.z)), normalize(vec3(sunDir.x, 0.0, sunDir.z))), 0.0);
-
-        vec3 horizonMix = mix(uHorizonColor, uWarmHorizon, pow(sunAzimuth, 3.0) * 0.42);
-        vec3 col;
-        if (h >= 0.0) {
-          float t1 = smoothstep(0.0, 0.22, h);
-          float t2 = smoothstep(0.15, 0.85, h);
-          col = mix(horizonMix, uMidSkyColor, t1);
-          col = mix(col, uZenithColor, t2);
-        } else {
-          col = mix(horizonMix, uGroundColor, smoothstep(0.0, -0.35, h));
-        }
-
-        // Mie solar scattering & bright sun disc
-        float sunDot = max(dot(dir, sunDir), 0.0);
-        float softGlow = pow(sunDot, 7.0) * 0.22 + pow(sunDot, 48.0) * 0.32 + pow(sunDot, 220.0) * 0.65;
-        float disc = smoothstep(0.9986, 0.9995, sunDot) * 1.5;
-        col += uSunColor * (softGlow + disc);
-
-        gl_FragColor = vec4(col, 1.0);
-      }
-    `,
-  });
-
-  const skyMesh = new THREE.Mesh(skyGeo, skyMat);
-  skyMesh.frustumCulled = false;
-  return skyMesh;
-}
-
-function createTerrainDetailTexture(maxAnisotropy: number): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 512;
-  const ctx = canvas.getContext('2d')!;
-
-  ctx.fillStyle = '#e8ece6';
-  ctx.fillRect(0, 0, 512, 512);
-
-  const rand = createSeededRandom(777);
-  // Layered organic micro-mottling for meadow/granite texture richness
-  for (let i = 0; i < 4200; i++) {
-    const x = rand() * 512;
-    const y = rand() * 512;
-    const r = 1.5 + rand() * 6.5;
-    const v = 205 + Math.floor(rand() * 48);
-    ctx.fillStyle = `rgba(${v}, ${v + 2}, ${v - 2}, 0.22)`;
-    ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(34, 34);
-  tex.anisotropy = maxAnisotropy;
-  tex.needsUpdate = true;
-  return tex;
-}
-
-function createWaterTexture(maxAnisotropy: number): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 512;
-  const ctx = canvas.getContext('2d')!;
-
-  ctx.fillStyle = '#1d6998';
-  ctx.fillRect(0, 0, 512, 512);
-
-  const rand = createSeededRandom(31415);
-  for (let i = 0; i < 420; i++) {
-    const x = rand() * 512;
-    const y = rand() * 512;
-    const w = 18 + rand() * 54;
-    const h = 2 + rand() * 4;
-    const bright = rand() > 0.45;
-    ctx.fillStyle = bright ? 'rgba(170, 224, 255, 0.16)' : 'rgba(12, 55, 92, 0.18)';
-    ctx.fillRect(x, y, w, h);
-  }
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(8, 10);
-  tex.anisotropy = maxAnisotropy;
-  tex.needsUpdate = true;
-  return tex;
-}
+// Atmospheric sky, Gerstner water, procedural PBR maps, and volumetric clouds live in dedicated shader modules.
 
 function createCirrusTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
@@ -343,7 +244,7 @@ function createRunwayTexture(
   return tex;
 }
 
-function createTerrainMesh(detailTex: THREE.CanvasTexture): THREE.Mesh {
+function createTerrainMesh(pbr: WorldPbrTextures): THREE.Mesh {
   const segs = 230;
   const geo = new THREE.PlaneGeometry(WORLD_SIZE, WORLD_SIZE, segs, segs);
   geo.rotateX(-Math.PI / 2);
@@ -404,11 +305,13 @@ function createTerrainMesh(detailTex: THREE.CanvasTexture): THREE.Mesh {
   geo.computeVertexNormals();
 
   const mat = new THREE.MeshStandardMaterial({
-    map: detailTex,
+    map: pbr.terrain.map,
+    normalMap: pbr.terrain.normalMap,
+    normalScale: new THREE.Vector2(0.85, 0.85),
+    roughnessMap: pbr.terrain.roughnessMap,
     vertexColors: true,
-    roughness: 0.9,
-    metalness: 0.02,
-    flatShading: true,
+    roughness: 1.0,
+    metalness: 0.03,
   });
 
   const mesh = new THREE.Mesh(geo, mat);
@@ -530,18 +433,23 @@ function createBuildingRegistry(): BuildingRegistry {
   return { list, charredMat, ashMat, emberMat, register };
 }
 
-function createAirportStructures(reg: BuildingRegistry): {
+function createAirportStructures(reg: BuildingRegistry, pbr: WorldPbrTextures): {
   group: THREE.Group;
   windsockCone: THREE.Mesh;
   beaconSpinner: THREE.Group;
+  glassMat: THREE.MeshPhysicalMaterial;
 } {
   const group = new THREE.Group();
 
-  // Taxiway + apron pad
+  // Taxiway + apron pad with procedural asphalt PBR maps
   const apronMat = new THREE.MeshStandardMaterial({
-    color: 0x3b424d,
-    roughness: 0.88,
-    metalness: 0.05,
+    color: 0xaab4c2,
+    map: pbr.asphalt.map,
+    normalMap: pbr.asphalt.normalMap,
+    normalScale: new THREE.Vector2(0.75, 0.75),
+    roughnessMap: pbr.asphalt.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.06,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
@@ -572,14 +480,49 @@ function createAirportStructures(reg: BuildingRegistry): {
     group.add(stripe);
   }
 
-  const wallMat = new THREE.MeshStandardMaterial({ color: 0xdfe6ee, roughness: 0.76, metalness: 0.12 });
-  const roofMat = new THREE.MeshStandardMaterial({ color: 0x243b55, roughness: 0.45, metalness: 0.38 });
-  const doorMat = new THREE.MeshStandardMaterial({ color: 0x344152, roughness: 0.62, metalness: 0.28 });
-  const trimMat = new THREE.MeshStandardMaterial({ color: 0xc23c32, roughness: 0.5, metalness: 0.22 });
-  const concreteMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.84, metalness: 0.06 });
+  const wallMat = new THREE.MeshStandardMaterial({
+    color: 0xe6edf4,
+    map: pbr.corrugatedMetal.map,
+    normalMap: pbr.corrugatedMetal.normalMap,
+    normalScale: new THREE.Vector2(0.8, 0.8),
+    roughnessMap: pbr.corrugatedMetal.roughnessMap,
+    metalnessMap: pbr.corrugatedMetal.metalnessMap,
+    roughness: 1.0,
+    metalness: 0.65,
+  });
+  const roofMat = new THREE.MeshStandardMaterial({
+    color: 0x2a4563,
+    map: pbr.corrugatedMetal.map,
+    normalMap: pbr.corrugatedMetal.normalMap,
+    normalScale: new THREE.Vector2(0.95, 0.95),
+    roughnessMap: pbr.corrugatedMetal.roughnessMap,
+    metalnessMap: pbr.corrugatedMetal.metalnessMap,
+    roughness: 0.9,
+    metalness: 0.72,
+  });
+  const doorMat = new THREE.MeshStandardMaterial({
+    color: 0x3b495c,
+    normalMap: pbr.corrugatedMetal.normalMap,
+    normalScale: new THREE.Vector2(0.65, 0.65),
+    roughnessMap: pbr.corrugatedMetal.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.42,
+  });
+  const trimMat = new THREE.MeshStandardMaterial({ color: 0xc23c32, roughness: 0.46, metalness: 0.25 });
+  const concreteMat = new THREE.MeshStandardMaterial({
+    color: 0xd8e0ea,
+    map: pbr.concrete.map,
+    normalMap: pbr.concrete.normalMap,
+    normalScale: new THREE.Vector2(0.75, 0.75),
+    roughnessMap: pbr.concrete.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.06,
+  });
   const glassMat = new THREE.MeshPhysicalMaterial({
     color: 0x163252,
-    roughness: 0.1,
+    emissive: new THREE.Color(0xffd27a),
+    emissiveIntensity: 0.0,
+    roughness: 0.08,
     metalness: 0.28,
     clearcoat: 1.0,
   });
@@ -816,13 +759,13 @@ function createAirportStructures(reg: BuildingRegistry): {
   beaconSpinner.add(beaconBar);
   const greenLens = new THREE.Mesh(
     new THREE.SphereGeometry(0.32, 10, 8),
-    new THREE.MeshBasicMaterial({ color: 0x34d399 }),
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(0x34d399).multiplyScalar(2.4), toneMapped: false }),
   );
   greenLens.position.x = 0.72;
   beaconSpinner.add(greenLens);
   const whiteLens = new THREE.Mesh(
     new THREE.SphereGeometry(0.32, 10, 8),
-    new THREE.MeshBasicMaterial({ color: 0xfef9c3 }),
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(0xfef9c3).multiplyScalar(2.6), toneMapped: false }),
   );
   whiteLens.position.x = -0.72;
   beaconSpinner.add(whiteLens);
@@ -846,21 +789,7 @@ function createAirportStructures(reg: BuildingRegistry): {
     intactGroup: tower,
   });
 
-  // PAPI Approach Glide-Slope Lights (left side of Runway 36 touchdown zone)
-  const papiHousingMat = new THREE.MeshStandardMaterial({ color: 0x1e2530, roughness: 0.7, metalness: 0.3 });
-  for (let i = 0; i < 4; i++) {
-    const px = -22 - i * 3.4;
-    const pz = 215;
-    const box = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.65, 1.1), papiHousingMat);
-    box.position.set(px, 0.42, pz);
-    group.add(box);
-    const lamp = new THREE.Mesh(
-      new THREE.SphereGeometry(0.34, 8, 8),
-      new THREE.MeshBasicMaterial({ color: i < 2 ? 0xf8fafc : 0xef4444 }),
-    );
-    lamp.position.set(px, 0.46, pz + 0.56);
-    group.add(lamp);
-  }
+  // Dynamic ICAO 4-light optical PAPI units are mounted across all 4 runway ends by createPapiLightSystem()
 
   // Windsock near runway threshold
   const windsockGroup = new THREE.Group();
@@ -887,24 +816,102 @@ function createAirportStructures(reg: BuildingRegistry): {
   windsockGroup.add(windsockCone);
   group.add(windsockGroup);
 
-  return { group, windsockCone, beaconSpinner };
+  return { group, windsockCone, beaconSpinner, glassMat };
 }
 
-function createLakesideVillageAndTargets(reg: BuildingRegistry): { group: THREE.Group; boats: THREE.Group[] } {
+function createLakesideVillageAndTargets(
+  reg: BuildingRegistry,
+  pbr: WorldPbrTextures,
+): { group: THREE.Group; boats: THREE.Group[] } {
   const group = new THREE.Group();
   const boats: THREE.Group[] = [];
 
-  const woodMat = new THREE.MeshStandardMaterial({ color: 0x7c5737, roughness: 0.88, metalness: 0.04 });
-  const chaletWallMat = new THREE.MeshStandardMaterial({ color: 0xefe7d8, roughness: 0.84, metalness: 0.04 });
-  const timberMat = new THREE.MeshStandardMaterial({ color: 0x6b4528, roughness: 0.88, metalness: 0.05 });
-  const chaletRoofMat = new THREE.MeshStandardMaterial({ color: 0x8f3328, roughness: 0.72, metalness: 0.12 });
-  const slateRoofMat = new THREE.MeshStandardMaterial({ color: 0x3b4859, roughness: 0.7, metalness: 0.18 });
-  const concreteMat = new THREE.MeshStandardMaterial({ color: 0x9aa4b0, roughness: 0.85, metalness: 0.08 });
-  const steelMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.45, metalness: 0.62 });
-  const siloWhiteMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.36, metalness: 0.42 });
+  const woodMat = new THREE.MeshStandardMaterial({
+    color: 0xa47a54,
+    map: pbr.timber.map,
+    normalMap: pbr.timber.normalMap,
+    normalScale: new THREE.Vector2(0.85, 0.85),
+    roughnessMap: pbr.timber.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.04,
+  });
+  const chaletWallMat = new THREE.MeshStandardMaterial({
+    color: 0xf4ede0,
+    map: pbr.concrete.map,
+    normalMap: pbr.concrete.normalMap,
+    normalScale: new THREE.Vector2(0.6, 0.6),
+    roughnessMap: pbr.concrete.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.04,
+  });
+  const timberMat = new THREE.MeshStandardMaterial({
+    color: 0x8b5d38,
+    map: pbr.timber.map,
+    normalMap: pbr.timber.normalMap,
+    normalScale: new THREE.Vector2(0.9, 0.9),
+    roughnessMap: pbr.timber.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.05,
+  });
+  const chaletRoofMat = new THREE.MeshStandardMaterial({
+    color: 0xa63c2f,
+    map: pbr.roofTiles.map,
+    normalMap: pbr.roofTiles.normalMap,
+    normalScale: new THREE.Vector2(0.95, 0.95),
+    roughnessMap: pbr.roofTiles.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.1,
+  });
+  const slateRoofMat = new THREE.MeshStandardMaterial({
+    color: 0x455469,
+    map: pbr.roofTiles.map,
+    normalMap: pbr.roofTiles.normalMap,
+    normalScale: new THREE.Vector2(0.9, 0.9),
+    roughnessMap: pbr.roofTiles.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.18,
+  });
+  const concreteMat = new THREE.MeshStandardMaterial({
+    color: 0xb2bcc8,
+    map: pbr.concrete.map,
+    normalMap: pbr.concrete.normalMap,
+    normalScale: new THREE.Vector2(0.8, 0.8),
+    roughnessMap: pbr.concrete.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.08,
+  });
+  const steelMat = new THREE.MeshStandardMaterial({
+    color: 0x526278,
+    map: pbr.corrugatedMetal.map,
+    normalMap: pbr.corrugatedMetal.normalMap,
+    normalScale: new THREE.Vector2(0.75, 0.75),
+    roughnessMap: pbr.corrugatedMetal.roughnessMap,
+    metalnessMap: pbr.corrugatedMetal.metalnessMap,
+    roughness: 0.9,
+    metalness: 0.78,
+  });
+  const siloWhiteMat = new THREE.MeshStandardMaterial({
+    color: 0xe6eef6,
+    normalMap: pbr.corrugatedMetal.normalMap,
+    normalScale: new THREE.Vector2(0.45, 0.45),
+    roughnessMap: pbr.corrugatedMetal.roughnessMap,
+    roughness: 0.85,
+    metalness: 0.48,
+  });
   const dangerRedMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.45, metalness: 0.25 });
-  const barnRedMat = new THREE.MeshStandardMaterial({ color: 0x9b2c2c, roughness: 0.78, metalness: 0.06 });
-  const warmWinMat = new THREE.MeshBasicMaterial({ color: 0xfde68a });
+  const barnRedMat = new THREE.MeshStandardMaterial({
+    color: 0xb53737,
+    map: pbr.timber.map,
+    normalMap: pbr.timber.normalMap,
+    normalScale: new THREE.Vector2(0.85, 0.85),
+    roughnessMap: pbr.timber.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.06,
+  });
+  const warmWinMat = new THREE.MeshBasicMaterial({
+    color: new THREE.Color(0xfde68a).multiplyScalar(1.65),
+    toneMapped: false,
+  });
 
   // 1. Wooden Lakeside Pier jutting into Alpine Lake from western shore (destructible!)
   const pier = new THREE.Group();
@@ -1359,14 +1366,14 @@ function createRunwayEdgeLights(): THREE.InstancedMesh {
   const total = countPerSide * 2 + thresholdLights;
 
   const bulbGeo = new THREE.CylinderGeometry(0.26, 0.34, 0.65, 6);
-  const bulbMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  const bulbMat = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false });
   const inst = new THREE.InstancedMesh(bulbGeo, bulbMat, total);
 
   const dummy = new THREE.Object3D();
-  const white = new THREE.Color(0xfff7dc);
-  const amber = new THREE.Color(0xfbbf24);
-  const green = new THREE.Color(0x34d399);
-  const red = new THREE.Color(0xf87171);
+  const white = new THREE.Color(0xfff7dc).multiplyScalar(2.1);
+  const amber = new THREE.Color(0xfbbf24).multiplyScalar(2.2);
+  const green = new THREE.Color(0x34d399).multiplyScalar(2.2);
+  const red = new THREE.Color(0xf87171).multiplyScalar(2.2);
 
   let idx = 0;
   const halfL = RUNWAY_LENGTH * 0.5;
@@ -1409,6 +1416,7 @@ function createRunwayEdgeLights(): THREE.InstancedMesh {
 function createSecondMountainAirstrip(
   secondRunwayTex: THREE.CanvasTexture,
   reg: BuildingRegistry,
+  pbr: WorldPbrTextures,
 ): {
   group: THREE.Group;
   outpostBeacon: THREE.Group;
@@ -1416,11 +1424,14 @@ function createSecondMountainAirstrip(
   const group = new THREE.Group();
   group.position.set(SECOND_RUNWAY_X, SECOND_RUNWAY_ELEV, SECOND_RUNWAY_Z);
 
-  // East-West Runway 09/27 surface (rotated 90° around Y so length runs along X)
+  // East-West Runway 09/27 surface with asphalt PBR normal & roughness maps
   const rwyMat = new THREE.MeshStandardMaterial({
     map: secondRunwayTex,
-    roughness: 0.85,
-    metalness: 0.04,
+    normalMap: pbr.asphalt.normalMap,
+    normalScale: new THREE.Vector2(0.7, 0.7),
+    roughnessMap: pbr.asphalt.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.05,
     polygonOffset: true,
     polygonOffsetFactor: -2,
     polygonOffsetUnits: -2,
@@ -1438,14 +1449,14 @@ function createSecondMountainAirstrip(
   const countPerSide = Math.floor(SECOND_RUNWAY_LENGTH / spacing) + 1;
   const total = countPerSide * 2 + 10;
   const bulbGeo = new THREE.CylinderGeometry(0.28, 0.36, 0.72, 6);
-  const bulbMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  const bulbMat = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false });
   const lights = new THREE.InstancedMesh(bulbGeo, bulbMat, total);
 
   const dummy = new THREE.Object3D();
-  const white = new THREE.Color(0xfff7dc);
-  const amber = new THREE.Color(0xfbbf24);
-  const green = new THREE.Color(0x34d399);
-  const red = new THREE.Color(0xf87171);
+  const white = new THREE.Color(0xfff7dc).multiplyScalar(2.1);
+  const amber = new THREE.Color(0xfbbf24).multiplyScalar(2.2);
+  const green = new THREE.Color(0x34d399).multiplyScalar(2.2);
+  const red = new THREE.Color(0xf87171).multiplyScalar(2.2);
 
   let idx = 0;
   const halfL = SECOND_RUNWAY_LENGTH * 0.5;
@@ -1483,8 +1494,12 @@ function createSecondMountainAirstrip(
 
   // Small concrete apron & taxiway connector on north side (-Z)
   const apronMat = new THREE.MeshStandardMaterial({
-    color: 0x414954,
-    roughness: 0.88,
+    color: 0xaab4c2,
+    map: pbr.asphalt.map,
+    normalMap: pbr.asphalt.normalMap,
+    normalScale: new THREE.Vector2(0.7, 0.7),
+    roughnessMap: pbr.asphalt.roughnessMap,
+    roughness: 1.0,
     metalness: 0.05,
     polygonOffset: true,
     polygonOffsetFactor: -1,
@@ -1501,11 +1516,42 @@ function createSecondMountainAirstrip(
   connector.position.set(-20, 0.045, -18);
   group.add(connector);
 
-  const timberWall = new THREE.MeshStandardMaterial({ color: 0x875c38, roughness: 0.85, metalness: 0.05 });
-  const roofMat = new THREE.MeshStandardMaterial({ color: 0x22384f, roughness: 0.48, metalness: 0.35 });
-  const doorMat = new THREE.MeshStandardMaterial({ color: 0x2e3947, roughness: 0.65, metalness: 0.25 });
+  const timberWall = new THREE.MeshStandardMaterial({
+    color: 0xa8774e,
+    map: pbr.timber.map,
+    normalMap: pbr.timber.normalMap,
+    normalScale: new THREE.Vector2(0.85, 0.85),
+    roughnessMap: pbr.timber.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.05,
+  });
+  const roofMat = new THREE.MeshStandardMaterial({
+    color: 0x2a4460,
+    map: pbr.corrugatedMetal.map,
+    normalMap: pbr.corrugatedMetal.normalMap,
+    normalScale: new THREE.Vector2(0.9, 0.9),
+    roughnessMap: pbr.corrugatedMetal.roughnessMap,
+    metalnessMap: pbr.corrugatedMetal.metalnessMap,
+    roughness: 0.9,
+    metalness: 0.65,
+  });
+  const doorMat = new THREE.MeshStandardMaterial({
+    color: 0x354252,
+    normalMap: pbr.corrugatedMetal.normalMap,
+    normalScale: new THREE.Vector2(0.6, 0.6),
+    roughnessMap: pbr.corrugatedMetal.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.35,
+  });
   const accentMat = new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.5, metalness: 0.2 });
-  const siloMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.36, metalness: 0.44 });
+  const siloMat = new THREE.MeshStandardMaterial({
+    color: 0xe6edf4,
+    normalMap: pbr.corrugatedMetal.normalMap,
+    normalScale: new THREE.Vector2(0.45, 0.45),
+    roughnessMap: pbr.corrugatedMetal.roughnessMap,
+    roughness: 0.85,
+    metalness: 0.5,
+  });
   const redBandMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.45, metalness: 0.25 });
 
   // Alpine Backcountry Outpost Hangar (destructible!)
@@ -1704,31 +1750,38 @@ function createForestAndRocks(buildings: DestructibleBuilding[]): VegetationHand
     return false;
   };
 
-  // --- 1. MULTI-TIER ALPINE SPRUCE & PINE FOREST (~1,150 trees) ---
-  const targetPines = 1150;
+  // --- 1. DENSE MULTI-TIER ALPINE SPRUCE & PINE FOREST (~3,400 trees framing wildlife clearings!) ---
+  const targetPines = 3400;
   const pineRecords: DestructibleVegRecord[] = [];
   const pineTints: number[] = [];
 
   let attempts = 0;
-  while (pineRecords.length < targetPines && attempts < 9500) {
+  while (pineRecords.length < targetPines && attempts < 28000) {
     attempts++;
-    const x = (rand() - 0.5) * 4400;
-    const z = (rand() - 0.5) * 4400;
+    // Concentrate rich woodland belts closer to the valley & foothills with organic clustered groves
+    const spread = rand() < 0.62 ? 2750 : 4450;
+    const x = (rand() - 0.5) * spread;
+    const z = (rand() - 0.5) * spread;
 
     if (isOnRunway(x, z) || isOnApron(x, z) || isOnSecondPlateau(x, z)) continue;
-    if (Math.abs(x) < 135 && Math.abs(z) < 420) continue;
+    if (Math.abs(x) < 130 && Math.abs(z) < 415) continue;
     if (Math.abs(x - SECOND_RUNWAY_X) < 385 && Math.abs(z - SECOND_RUNWAY_Z) < 150) continue;
     if (isOverLake(x, z)) continue;
-    if (isNearBuilding(x, z, 11)) continue;
+    if (isInAlpineClearing(x, z, 2)) continue;
+    if (isNearBuilding(x, z, 10)) continue;
+
+    // Natural forest clustering modulation so trees form lush alpine woodland pockets
+    const cluster = 0.5 + 0.5 * Math.sin(x * 0.0068 + Math.cos(z * 0.0054) * 1.4) * Math.cos(z * 0.0062);
+    if (rand() > 0.34 + cluster * 0.66) continue;
 
     const y = groundHeightAt(x, z);
-    if (y < LAKE_LEVEL + 5.5 || y > 142) continue;
+    if (y < LAKE_LEVEL + 4.5 || y > 146) continue;
 
-    const s = 0.78 + rand() * 0.72;
+    const s = 0.72 + rand() * 0.78;
     const tint = rand();
     dummy.position.set(x, y - 0.45, z);
     dummy.rotation.set(0, rand() * Math.PI * 2, 0);
-    dummy.scale.set(s, s * (0.9 + tint * 0.34), s);
+    dummy.scale.set(s, s * (0.88 + tint * 0.36), s);
     dummy.updateMatrix();
 
     pineRecords.push({ x, y, z, intact: true, matrix: dummy.matrix.clone() });
@@ -1792,31 +1845,31 @@ function createForestAndRocks(buildings: DestructibleBuilding[]): VegetationHand
     natureGroup.add(m);
   }
 
-  // --- 2. BROADLEAF DECIDUOUS TREES (Oaks, Birches & Autumn Maples — ~460 trees in valley & lakeside) ---
-  const targetDeciduous = 460;
+  // --- 2. DENSE BROADLEAF DECIDUOUS TREES (Oaks, Birches & Autumn Maples — ~1,250 trees in valley & lakeside) ---
+  const targetDeciduous = 1250;
   const decRecords: DestructibleVegRecord[] = [];
   const decTints: number[] = [];
 
   let dTries = 0;
-  while (decRecords.length < targetDeciduous && dTries < 5600) {
+  while (decRecords.length < targetDeciduous && dTries < 16000) {
     dTries++;
-    // Concentrate lush broadleaf trees in lower valley meadows, village hills & lakeside
-    const x = (rand() - 0.5) * 2800;
-    const z = (rand() - 0.5) * 2800;
+    const x = (rand() - 0.5) * 2900;
+    const z = (rand() - 0.5) * 2900;
 
     if (isOnRunway(x, z) || isOnApron(x, z) || isOnSecondPlateau(x, z)) continue;
-    if (Math.abs(x) < 128 && Math.abs(z) < 410) continue;
+    if (Math.abs(x) < 126 && Math.abs(z) < 405) continue;
     if (isOverLake(x, z)) continue;
-    if (isNearBuilding(x, z, 9)) continue;
+    if (isInAlpineClearing(x, z, 1)) continue;
+    if (isNearBuilding(x, z, 8.5)) continue;
 
     const y = groundHeightAt(x, z);
-    if (y < LAKE_LEVEL + 3.2 || y > 58) continue;
+    if (y < LAKE_LEVEL + 2.8 || y > 64) continue;
 
-    const s = 0.85 + rand() * 0.62;
+    const s = 0.8 + rand() * 0.66;
     const tint = rand();
     dummy.position.set(x, y - 0.35, z);
     dummy.rotation.set(0, rand() * Math.PI * 2, 0);
-    dummy.scale.set(s, s * (0.9 + rand() * 0.25), s);
+    dummy.scale.set(s, s * (0.88 + rand() * 0.28), s);
     dummy.updateMatrix();
 
     decRecords.push({ x, y, z, intact: true, matrix: dummy.matrix.clone() });
@@ -1873,8 +1926,8 @@ function createForestAndRocks(buildings: DestructibleBuilding[]): VegetationHand
     natureGroup.add(m);
   }
 
-  // --- 3. LOW ALPINE SHRUBS & MEADOW BUSHES (~620 clusters) ---
-  const targetBushes = 620;
+  // --- 3. LUSH ALPINE SHRUBS, UNDERBRUSH & CLEARING-EDGE BUSHES (~1,900 clusters) ---
+  const targetBushes = 1900;
   const bushRecords: DestructibleVegRecord[] = [];
   const bushGeo = new THREE.DodecahedronGeometry(2.1, 1);
   bushGeo.scale(1.25, 0.68, 1.18);
@@ -1886,19 +1939,21 @@ function createForestAndRocks(buildings: DestructibleBuilding[]): VegetationHand
   const bushHeather = new THREE.Color(0x6e8544);
 
   let bTries = 0;
-  while (bushRecords.length < targetBushes && bTries < 5200) {
+  while (bushRecords.length < targetBushes && bTries < 18000) {
     bTries++;
-    const x = (rand() - 0.5) * 3200;
-    const z = (rand() - 0.5) * 3200;
+    const x = (rand() - 0.5) * 3300;
+    const z = (rand() - 0.5) * 3300;
     if (isOnRunway(x, z) || isOnApron(x, z) || isOnSecondPlateau(x, z)) continue;
-    if (Math.abs(x) < 122 && Math.abs(z) < 405) continue;
+    if (Math.abs(x) < 120 && Math.abs(z) < 402) continue;
     if (isOverLake(x, z)) continue;
+    // Allow bushes right along the outer rim of clearings, keep inner meadow grass clear for grazing
+    if (isInAlpineClearing(x, z, -12)) continue;
     if (isNearBuilding(x, z, 5)) continue;
 
     const y = groundHeightAt(x, z);
-    if (y < LAKE_LEVEL + 2.2 || y > 96) continue;
+    if (y < LAKE_LEVEL + 2.0 || y > 102) continue;
 
-    const s = 0.7 + rand() * 1.1;
+    const s = 0.65 + rand() * 1.15;
     dummy.position.set(x, y - 0.2, z);
     dummy.rotation.set(0, rand() * Math.PI * 2, 0);
     dummy.scale.set(s * (0.9 + rand() * 0.35), s * (0.75 + rand() * 0.4), s);
@@ -2109,91 +2164,8 @@ function createForestAndRocks(buildings: DestructibleBuilding[]): VegetationHand
   };
 }
 
-function createLayeredClouds(cirrusTex: THREE.CanvasTexture): {
-  cloudsGroup: THREE.Group;
-  cirrusLayer: THREE.Mesh;
-} {
-  const cloudsGroup = new THREE.Group();
-  const rand = createSeededRandom(9001);
-
-  // Build a smoothly vertex-shaded cumulus puff geometry: bright ivory top -> soft blue-slate underside
-  const puffGeo = new THREE.IcosahedronGeometry(1, 2);
-  const posAttr = puffGeo.attributes.position;
-  const puffColors = new Float32Array(posAttr.count * 3);
-  const topCol = new THREE.Color(0xffffff);
-  const midCol = new THREE.Color(0xf2f7fc);
-  const botCol = new THREE.Color(0xb2c9e0);
-  const c = new THREE.Color();
-
-  for (let i = 0; i < posAttr.count; i++) {
-    const py = posAttr.getY(i);
-    // Slightly flatten bottom of cumulus puffs like a real condensation level
-    if (py < -0.25) {
-      posAttr.setY(i, -0.25 + (py + 0.25) * 0.42);
-    }
-    const t = THREE.MathUtils.clamp((py + 0.75) / 1.75, 0, 1);
-    if (t < 0.45) {
-      c.copy(botCol).lerp(midCol, t / 0.45);
-    } else {
-      c.copy(midCol).lerp(topCol, (t - 0.45) / 0.55);
-    }
-    puffColors[i * 3] = c.r;
-    puffColors[i * 3 + 1] = c.g;
-    puffColors[i * 3 + 2] = c.b;
-  }
-  puffGeo.setAttribute('color', new THREE.BufferAttribute(puffColors, 3));
-  puffGeo.computeVertexNormals();
-
-  const puffMat = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    roughness: 0.96,
-    metalness: 0.0,
-    transparent: true,
-    opacity: 0.93,
-  });
-
-  // 58 multi-puff cumulus banks across mid-to-upper sky
-  const clusterCount = 58;
-  const puffsPerCluster = 6;
-  const totalPuffs = clusterCount * puffsPerCluster;
-  const inst = new THREE.InstancedMesh(puffGeo, puffMat, totalPuffs);
-
-  const dummy = new THREE.Object3D();
-  let idx = 0;
-
-  for (let cl = 0; cl < clusterCount; cl++) {
-    const cx = (rand() - 0.5) * 4400;
-    const cz = (rand() - 0.5) * 4400;
-    const cy = 195 + rand() * 215;
-    const baseScale = 26 + rand() * 34;
-
-    for (let p = 0; p < puffsPerCluster; p++) {
-      // Central tall puff + surrounding flanking lobes
-      const isCrown = p === 0;
-      const angle = (p / Math.max(1, puffsPerCluster - 1)) * Math.PI * 2 + rand() * 0.6;
-      const radial = isCrown ? 0 : baseScale * (0.65 + rand() * 0.78);
-      const ox = Math.cos(angle) * radial * 1.25;
-      const oz = Math.sin(angle) * radial * 0.95;
-      const oy = isCrown ? baseScale * 0.24 : (rand() - 0.45) * baseScale * 0.28;
-
-      const sx = baseScale * (isCrown ? 1.15 : 0.62 + rand() * 0.55);
-      const sy = baseScale * (isCrown ? 0.64 : 0.34 + rand() * 0.26);
-      const sz = baseScale * (isCrown ? 1.05 : 0.58 + rand() * 0.52);
-
-      dummy.position.set(cx + ox, cy + oy, cz + oz);
-      dummy.rotation.set(0, rand() * Math.PI * 2, 0);
-      dummy.scale.set(sx, sy, sz);
-      dummy.updateMatrix();
-      inst.setMatrixAt(idx++, dummy.matrix);
-    }
-  }
-
-  inst.instanceMatrix.needsUpdate = true;
-  inst.computeBoundingSphere();
-  cloudsGroup.add(inst);
-
-  // High-altitude wispy cirrus veil plane
-  const cirrusGeo = new THREE.PlaneGeometry(5400, 5400);
+function createHighCirrusVeil(cirrusTex: THREE.CanvasTexture): THREE.Mesh {
+  const cirrusGeo = new THREE.PlaneGeometry(5800, 5800);
   cirrusGeo.rotateX(Math.PI / 2);
   cirrusTex.wrapS = THREE.RepeatWrapping;
   cirrusTex.wrapT = THREE.RepeatWrapping;
@@ -2201,15 +2173,14 @@ function createLayeredClouds(cirrusTex: THREE.CanvasTexture): {
   const cirrusMat = new THREE.MeshBasicMaterial({
     map: cirrusTex,
     transparent: true,
-    opacity: 0.75,
+    opacity: 0.48,
     depthWrite: false,
     side: THREE.DoubleSide,
   });
   const cirrusLayer = new THREE.Mesh(cirrusGeo, cirrusMat);
-  cirrusLayer.position.y = 540;
-  cloudsGroup.add(cirrusLayer);
-
-  return { cloudsGroup, cirrusLayer };
+  cirrusLayer.position.y = 890;
+  cirrusLayer.renderOrder = 0;
+  return cirrusLayer;
 }
 
 function createSkyRings(): RingVisual[] {
@@ -2287,43 +2258,35 @@ function createSkyRings(): RingVisual[] {
   return visuals;
 }
 
-export function createWorld(maxAnisotropy: number): WorldHandles {
+export function createWorld(maxAnisotropy: number, isSoftwareGl = false): WorldHandles {
   const group = new THREE.Group();
   const sunDirection = new THREE.Vector3(0.58, 0.52, -0.62).normalize();
 
-  // Sky Dome
-  const skyDome = createSkyDome(sunDirection);
+  // Procedural PBR Texture Suite (Terrain, Asphalt, Corrugated Metal, Concrete, Timber, Roof Tiles)
+  const pbr = createWorldPbrTextures(maxAnisotropy);
+
+  // Physically Based Rayleigh + Mie + Ozone Atmospheric Scattering Sky Dome
+  const atmosphere = createAtmosphericSky(sunDirection, HORIZON_FOG_COLOR, isSoftwareGl);
+  const skyDome = atmosphere.mesh;
   group.add(skyDome);
 
-  // Terrain with micro-detail texture
-  const detailTex = createTerrainDetailTexture(maxAnisotropy);
-  const terrainMesh = createTerrainMesh(detailTex);
+  // Alpine Terrain with Procedural PBR Albedo, Normal & Roughness Maps
+  const terrainMesh = createTerrainMesh(pbr);
   group.add(terrainMesh);
 
-  // Shimmering Alpine Lake
-  const waterTex = createWaterTexture(maxAnisotropy);
-  const lakeGeo = new THREE.CircleGeometry(475, 48);
-  lakeGeo.rotateX(-Math.PI / 2);
-  const lakeMat = new THREE.MeshPhysicalMaterial({
-    map: waterTex,
-    color: 0x2679ab,
-    roughness: 0.14,
-    metalness: 0.24,
-    clearcoat: 0.9,
-    clearcoatRoughness: 0.1,
-  });
-  const lakeMesh = new THREE.Mesh(lakeGeo, lakeMat);
-  lakeMesh.position.set(620, LAKE_LEVEL, -280);
-  lakeMesh.scale.set(0.84, 1, 1.16);
-  lakeMesh.receiveShadow = true;
-  group.add(lakeMesh);
+  // 6-Component Directional Gerstner Wave Alpine Lake
+  const gerstnerWater = createGerstnerWater(sunDirection, HORIZON_FOG_COLOR, maxAnisotropy, isSoftwareGl);
+  group.add(gerstnerWater.mesh);
 
-  // Striped Main Runway (36/18)
+  // Striped Main Runway (36/18) with Asphalt PBR Normal & Roughness Maps
   const runwayTex = createRunwayTexture(maxAnisotropy, '36', '18');
   const runwayMat = new THREE.MeshStandardMaterial({
     map: runwayTex,
-    roughness: 0.85,
-    metalness: 0.04,
+    normalMap: pbr.asphalt.normalMap,
+    normalScale: new THREE.Vector2(0.75, 0.75),
+    roughnessMap: pbr.asphalt.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.05,
     polygonOffset: true,
     polygonOffsetFactor: -2,
     polygonOffsetUnits: -2,
@@ -2342,27 +2305,54 @@ export function createWorld(maxAnisotropy: number): WorldHandles {
   // Destructible Building Registry
   const registry = createBuildingRegistry();
 
-  // Airport buildings, PAPI lights, rotating beacon & windsock
-  const { group: structuresGroup, windsockCone, beaconSpinner } = createAirportStructures(registry);
+  // Airport buildings, rotating beacon & windsock (PBR corrugated metal & concrete)
+  const {
+    group: structuresGroup,
+    windsockCone,
+    beaconSpinner,
+    glassMat: airportGlassMat,
+  } = createAirportStructures(registry, pbr);
   group.add(structuresGroup);
+
+  // Dynamic Optical ICAO 4-Light PAPI Approach Systems on all 4 runway ends (RWY 36, 18, 09, 27)
+  const papiLights = createPapiLightSystem();
+  group.add(papiLights.group);
 
   // Second Backcountry Mountain Airstrip (Runway 09/27 behind northern mountains)
   const secondRunwayTex = createRunwayTexture(maxAnisotropy, '09', '27');
-  const { group: secondAirstripGroup, outpostBeacon } = createSecondMountainAirstrip(secondRunwayTex, registry);
+  const { group: secondAirstripGroup, outpostBeacon } = createSecondMountainAirstrip(
+    secondRunwayTex,
+    registry,
+    pbr,
+  );
   group.add(secondAirstripGroup);
 
-  // Expanded Alpine Lakeside Town, Industrial & Radar Depot, Farms, Pier & Sailboats
-  const { group: villageGroup, boats } = createLakesideVillageAndTargets(registry);
+  // Expanded Alpine Lakeside Town, Industrial & Radar Depot, Farms, Pier & Sailboats (PBR timber, stucco, tile roofs)
+  const { group: villageGroup, boats } = createLakesideVillageAndTargets(registry, pbr);
   group.add(villageGroup);
 
-  // Upgraded Multi-Species Destructible Vegetation & Granite Boulders
+  // Upgraded High-Density Multi-Species Destructible Vegetation & Granite Boulders
   const vegetation = createForestAndRocks(registry.list);
   group.add(vegetation.group);
 
-  // Multi-layer Volumetric-style Cumulus & High Cirrus Clouds
+  // Grazing Alpine Wildlife Herds (Dairy Cows & Roe/Red Deer on sunlit valley clearings)
+  const wildlife = createAlpineWildlife();
+  group.add(wildlife.group);
+
+  // 3D Raymarched Volumetric Cloud Deck + 20 Fly-Through Alpine Cumulus Volumes + High Cirrus Veil
+  const volumetricClouds = createVolumetricCloudSystem(sunDirection, HORIZON_FOG_COLOR, isSoftwareGl);
+  const cloudsGroup = volumetricClouds.group;
   const cirrusTex = createCirrusTexture();
-  const { cloudsGroup, cirrusLayer } = createLayeredClouds(cirrusTex);
+  const cirrusLayer = createHighCirrusVeil(cirrusTex);
+  const cirrusMat = cirrusLayer.material as THREE.MeshBasicMaterial;
+  const cirrusDayColor = new THREE.Color(0xffffff);
+  const cirrusNightColor = new THREE.Color(0x4c668f);
+  cloudsGroup.add(cirrusLayer);
   group.add(cloudsGroup);
+
+  // GPU-Wrapping 3D Rain Streaks & Storm Lightning Controller
+  const weatherEffects = createWeatherEffects(isSoftwareGl);
+  group.add(weatherEffects.group);
 
   // Glowing Sky Rings
   const rings = createSkyRings();
@@ -2475,32 +2465,82 @@ export function createWorld(maxAnisotropy: number): WorldHandles {
     vegetation.resetAll();
   };
 
-  const update = (elapsed: number, aircraftPos: THREE.Vector3, activeRingIndex: number) => {
-    skyDome.position.copy(aircraftPos);
+  const update = (
+    elapsed: number,
+    dt: number,
+    cameraPos: THREE.Vector3,
+    aircraftPos: THREE.Vector3,
+    aircraftVel: THREE.Vector3,
+    activeRingIndex: number,
+    fogDensity: number,
+    fogColor: THREE.Color,
+    nightFactor: number,
+    rainIntensity: number,
+    cloudCoverage: number,
+  ): WorldUpdateResult => {
+    // 3D Falling Rain Streaks + Storm Sheet-Lightning Controller
+    const weatherRes = weatherEffects.update(dt, elapsed, cameraPos, aircraftVel, rainIntensity, nightFactor);
+    const overcast = THREE.MathUtils.clamp(
+      rainIntensity * 0.72 + Math.max(0, cloudCoverage - 0.42) * 0.55,
+      0,
+      1,
+    );
 
-    // Windsock & rotating airport beacons
-    windsockCone.rotation.y = Math.sin(elapsed * 2.4) * 0.16 + 0.35;
-    windsockCone.rotation.z = -0.12 + Math.sin(elapsed * 4.1) * 0.06;
+    // Physical Atmospheric Scattering Sky Dome (Day Sun / Night Moon + Stars / Storm Overcast & Lightning)
+    atmosphere.update(cameraPos, elapsed, nightFactor, fogColor, overcast, weatherRes.lightningFlash);
+
+    // 3D Raymarched Volumetric Clouds & high cirrus veil
+    volumetricClouds.update(
+      elapsed,
+      cameraPos,
+      nightFactor,
+      fogColor,
+      cloudCoverage,
+      rainIntensity,
+      weatherRes.lightningFlash,
+    );
+    cirrusLayer.visible = cloudCoverage > 0.04;
+    if (cirrusLayer.visible) {
+      cirrusTex.offset.x = (elapsed * 0.0032) % 1;
+      cirrusTex.offset.y = (elapsed * 0.0014) % 1;
+      cirrusLayer.position.x = cameraPos.x * 0.35;
+      cirrusLayer.position.z = cameraPos.z * 0.35;
+      const cirrusCov = THREE.MathUtils.clamp(cloudCoverage * 1.45, 0, 1);
+      cirrusMat.opacity = THREE.MathUtils.lerp(0.48, 0.14, nightFactor) * cirrusCov * (1 - rainIntensity * 0.4);
+      cirrusMat.color.copy(cirrusDayColor).lerp(cirrusNightColor, nightFactor);
+    }
+
+    // Warm golden airport Control Tower & Passenger Terminal interior window glow at night (or dark storms)
+    airportGlassMat.emissiveIntensity = Math.max(nightFactor * 1.55, rainIntensity * 0.75);
+
+    // Live Optical ICAO PAPI Glideslope Lights (White/Red transition by approach angle)
+    const papiStatus = papiLights.update(aircraftPos, Math.max(nightFactor, rainIntensity * 0.65));
+
+    // 6-Component Directional Gerstner Wave Alpine Lake (Day, Night & Stormy Choppiness)
+    gerstnerWater.update(elapsed, fogDensity, fogColor, nightFactor, rainIntensity);
+
+    // Grazing Alpine Cows & Deer on valley clearings
+    wildlife.update(elapsed, dt);
+
+    // Windsock & rotating airport beacons (windsock whips faster & straighter in rainstorms)
+    const windSpeed = 1 + rainIntensity * 2.2;
+    windsockCone.rotation.y = Math.sin(elapsed * 2.4 * windSpeed) * (0.16 + rainIntensity * 0.12) + 0.35;
+    windsockCone.rotation.z = -0.12 + rainIntensity * 0.10 + Math.sin(elapsed * 4.1 * windSpeed) * 0.06;
     beaconSpinner.rotation.y = elapsed * 2.1;
     outpostBeacon.rotation.y = -elapsed * 2.4;
 
-    // Gentle cloud & cirrus drift + shimmering lake ripples
-    cloudsGroup.position.x = Math.sin(elapsed * 0.01) * 180;
-    cirrusTex.offset.x = (elapsed * 0.004) % 1;
-    cirrusTex.offset.y = (elapsed * 0.0018) % 1;
-    cirrusLayer.position.x = aircraftPos.x * 0.35;
-    cirrusLayer.position.z = aircraftPos.z * 0.35;
-    waterTex.offset.x = (elapsed * 0.012) % 1;
-    waterTex.offset.y = (elapsed * 0.008) % 1;
-
-    // Subtle sailboat bobbing
+    // Synchronize sailboats with live Gerstner wave height & surface slope
     for (let i = 0; i < boats.length; i++) {
-      if (!boats[i].visible) continue;
-      boats[i].rotation.z = Math.sin(elapsed * 1.1 + i * 1.7) * 0.055;
-      boats[i].position.y = LAKE_LEVEL + 0.14 + Math.sin(elapsed * 1.6 + i) * 0.08;
+      const boat = boats[i];
+      if (!boat.visible) continue;
+      const wave = gerstnerWater.sampleWave(boat.position.x, boat.position.z, elapsed, rainIntensity);
+      boat.position.y = wave.height + 0.12;
+      boat.rotation.z = THREE.MathUtils.clamp(-wave.slopeX * 1.4, -0.30, 0.30);
+      boat.rotation.x = THREE.MathUtils.clamp(wave.slopeZ * 1.4, -0.30, 0.30);
     }
 
-    // Animate sky rings
+    // Animate sky rings (slightly brighter emissive at night or in heavy storms for crisp Emissive Bloom)
+    const ringBoost = 1.0 + Math.max(nightFactor * 0.75, rainIntensity * 0.45);
     for (let i = 0; i < rings.length; i++) {
       const r = rings[i];
       r.haloMesh.rotation.z = elapsed * (i === activeRingIndex ? 0.9 : 0.35);
@@ -2508,11 +2548,11 @@ export function createWorld(maxAnisotropy: number): WorldHandles {
       if (r.config.cleared) {
         r.torusMat.color.setHex(0x10b981);
         r.torusMat.emissive.setHex(0x059669);
-        r.torusMat.emissiveIntensity = 0.4;
+        r.torusMat.emissiveIntensity = 0.45 * ringBoost;
         r.haloMat.color.setHex(0x34d399);
-        r.haloMat.opacity = 0.2;
+        r.haloMat.opacity = 0.22;
       } else if (i === activeRingIndex) {
-        const pulse = 0.85 + Math.sin(elapsed * 4.5) * 0.35;
+        const pulse = (0.95 + Math.sin(elapsed * 4.5) * 0.35) * ringBoost;
         r.torusMat.color.setHex(0xfbbf24);
         r.torusMat.emissive.setHex(0xf59e0b);
         r.torusMat.emissiveIntensity = pulse;
@@ -2523,19 +2563,30 @@ export function createWorld(maxAnisotropy: number): WorldHandles {
       } else {
         r.torusMat.color.setHex(0x38bdf8);
         r.torusMat.emissive.setHex(0x0284c7);
-        r.torusMat.emissiveIntensity = 0.65;
+        r.torusMat.emissiveIntensity = 0.72 * ringBoost;
         r.haloMat.color.setHex(0x7dd3fc);
         r.haloMat.opacity = 0.36;
         r.group.scale.setScalar(1);
       }
     }
+
+    return {
+      papi: papiStatus,
+      lightningFlash: weatherRes.lightningFlash,
+      justStruckLightning: weatherRes.justStruckLightning,
+    };
   };
 
   const dispose = () => {
+    atmosphere.dispose();
+    gerstnerWater.dispose();
+    volumetricClouds.dispose();
+    weatherEffects.dispose();
+    wildlife.dispose();
+    papiLights.dispose();
+    pbr.dispose();
     runwayTex.dispose();
     secondRunwayTex.dispose();
-    detailTex.dispose();
-    waterTex.dispose();
     cirrusTex.dispose();
     registry.charredMat.dispose();
     registry.ashMat.dispose();
@@ -2559,6 +2610,7 @@ export function createWorld(maxAnisotropy: number): WorldHandles {
     cloudsGroup,
     windsockCone,
     sunDirection,
+    moonDirection: atmosphere.moonDirection,
     checkProjectileHitBuilding,
     applyBlastDamage,
     getSmokingRuins: () => smokingRuins,
@@ -2568,6 +2620,7 @@ export function createWorld(maxAnisotropy: number): WorldHandles {
       destroyedTrees: vegetation.getDestroyedTreeCount(),
     }),
     resetDestruction,
+    sampleCloudImmersion: volumetricClouds.sampleCloudImmersion,
     update,
     dispose,
   };
